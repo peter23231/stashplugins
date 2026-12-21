@@ -2,32 +2,112 @@
   "use strict";
 
   const PLUGIN_ID = "trackSelector";
-  const BAR_ID = "ts-track-selector-bar";
+  const WRAPPER_CLASS = "ts-vjs-btn";
   const TRACK_ATTR = "data-ts-injected";
+  const STORAGE_KEY = "stash_track_selector_prefs_v1";
+  const MAX_SAVED_PREFS = 500;
+
+  const SVG_CC =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1z"/></svg>';
+
+  const SVG_AUDIO =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 0 0-9 9v7a2 2 0 0 0 2 2h3v-8H5v-1a7 7 0 0 1 14 0v1h-3v8h3a2 2 0 0 0 2-2v-7a9 9 0 0 0-9-9z"/></svg>';
 
   // ---------------------------------------------------------------------------
-  // GraphQL Helper
+  // GraphQL Helpers & Plugin Settings
   // ---------------------------------------------------------------------------
-  async function runOp(args) {
+  async function gql(query, variables) {
     const res = await fetch("/graphql", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "same-origin",
-      body: JSON.stringify({
-        query: `mutation RunTrackSelectorOp($plugin_id: ID!, $args: Map) {
-          runPluginOperation(plugin_id: $plugin_id, args: $args)
-        }`,
-        variables: { plugin_id: PLUGIN_ID, args },
-      }),
+      body: JSON.stringify({ query, variables: variables || {} }),
     });
     if (!res.ok) throw new Error(`GraphQL HTTP ${res.status}`);
     const json = await res.json();
     if (json.errors && json.errors.length) {
       throw new Error(json.errors.map((e) => e.message).join("; "));
     }
-    return json.data.runPluginOperation;
+    return json.data;
   }
 
+  async function runOp(args) {
+    const data = await gql(
+      `mutation RunTrackSelectorOp($plugin_id: ID!, $args: Map) {
+        runPluginOperation(plugin_id: $plugin_id, args: $args)
+      }`,
+      { plugin_id: PLUGIN_ID, args }
+    );
+    return data.runPluginOperation;
+  }
+
+  let cachedSettings = null;
+  let settingsFetchedAt = 0;
+
+  async function getPluginSettings() {
+    const now = Date.now();
+    if (cachedSettings && now - settingsFetchedAt < 60_000) {
+      return cachedSettings;
+    }
+    const defaults = { preferredLanguage: "en", autoSubtitles: true };
+    try {
+      const data = await gql(`query GetTrackSelectorConfig { configuration { plugins } }`);
+      const cfg = data?.configuration?.plugins?.[PLUGIN_ID] || {};
+      const prefLang =
+        typeof cfg.preferredLanguage === "string" && cfg.preferredLanguage.trim()
+          ? cfg.preferredLanguage.trim().toLowerCase().slice(0, 2)
+          : "en";
+      const autoSub = cfg.autoSubtitles === undefined ? true : Boolean(cfg.autoSubtitles);
+      cachedSettings = { preferredLanguage: prefLang, autoSubtitles: autoSub };
+      settingsFetchedAt = now;
+      return cachedSettings;
+    } catch {
+      return defaults;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-File Preference Storage (localStorage)
+  // ---------------------------------------------------------------------------
+  function loadAllPrefs() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function getSavedPref(fileId) {
+    if (!fileId) return null;
+    const all = loadAllPrefs();
+    return all[String(fileId)] || null;
+  }
+
+  function savePref(fileId, patch) {
+    if (!fileId) return;
+    try {
+      const all = loadAllPrefs();
+      const key = String(fileId);
+      all[key] = Object.assign({}, all[key] || {}, patch, { updatedAt: Date.now() });
+
+      // Trim oldest entries if over cap
+      const keys = Object.keys(all);
+      if (keys.length > MAX_SAVED_PREFS) {
+        keys
+          .sort((a, b) => (all[a].updatedAt || 0) - (all[b].updatedAt || 0))
+          .slice(0, keys.length - MAX_SAVED_PREFS)
+          .forEach((k) => delete all[k]);
+      }
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // DOM & Player Helpers
+  // ---------------------------------------------------------------------------
   function showToast(msg, isError) {
     const prev = document.querySelector(".ts-toast");
     if (prev) prev.remove();
@@ -61,6 +141,20 @@
     return null;
   }
 
+  function waitForControlBar(sceneId, timeoutMs) {
+    return new Promise((resolve) => {
+      const start = Date.now();
+      const check = () => {
+        if (getSceneIdFromUrl() !== sceneId) return resolve(null);
+        const bar = document.querySelector(".video-js .vjs-control-bar");
+        if (bar) return resolve(bar);
+        if (Date.now() - start >= timeoutMs) return resolve(null);
+        setTimeout(check, 200);
+      };
+      check();
+    });
+  }
+
   function formatSubLabel(s) {
     const parts = [];
     if (s.language) parts.push(s.language.toUpperCase());
@@ -75,23 +169,35 @@
 
   function formatAudioLabel(a, isDefaultChoice) {
     const parts = [];
-    if (isDefaultChoice) parts.push("Default:");
     if (a.language) parts.push(a.language.toUpperCase());
     else if (a.raw_language) parts.push(a.raw_language.toUpperCase());
     else parts.push(`Track ${a.pos + 1}`);
     if (a.title) parts.push(a.title);
     const meta = [a.codec, a.channels ? `${a.channels}ch` : ""].filter(Boolean).join(" ");
     if (meta) parts.push(`[${meta}]`);
+    if (isDefaultChoice) parts.push("(Default)");
     return parts.join(" ");
   }
 
+  function shortLang(track) {
+    if (!track) return "";
+    if (track.language) return track.language.toUpperCase();
+    if (track.raw_language) return track.raw_language.slice(0, 3).toUpperCase();
+    return `#${track.pos + 1}`;
+  }
+
   // ---------------------------------------------------------------------------
-  // Active Track State (cleaned up on scene navigation)
+  // Active Track State
   // ---------------------------------------------------------------------------
   let activeSceneId = null;
   let injectedVjsTrack = null;
   let altAudio = null;
   let altAudioCleanup = null;
+  let docClickHandler = null;
+
+  function closeAllMenus() {
+    document.querySelectorAll(`.${WRAPPER_CLASS}.ts-open`).forEach((el) => el.classList.remove("ts-open"));
+  }
 
   function clearInjectedSubtitle() {
     const video = getVideoEl();
@@ -121,29 +227,19 @@
   function applySubtitle(url, trackMeta) {
     clearInjectedSubtitle();
     const video = getVideoEl();
-    if (!video) {
-      showToast("Video player not found on page.", true);
-      return;
-    }
+    if (!video) return false;
 
     const label = formatSubLabel(trackMeta);
     const srclang = trackMeta.language || "en";
     const player = getVjsPlayer(video);
 
     if (player && typeof player.addRemoteTextTrack === "function") {
-      // Hide any existing text tracks so they don't overlap
       const tracks = player.textTracks();
       for (let i = 0; i < tracks.length; i++) {
         if (tracks[i].mode === "showing") tracks[i].mode = "disabled";
       }
       injectedVjsTrack = player.addRemoteTextTrack(
-        {
-          kind: "subtitles",
-          src: url,
-          srclang,
-          label,
-          default: true,
-        },
+        { kind: "subtitles", src: url, srclang, label, default: true },
         false
       );
       if (injectedVjsTrack && injectedVjsTrack.track) {
@@ -162,6 +258,7 @@
         trackEl.track.mode = "showing";
       }
     }
+    return true;
   }
 
   function clearAltAudio(restoreVideoUnmute) {
@@ -185,10 +282,7 @@
   function attachAltAudio(url) {
     clearAltAudio(false);
     const video = getVideoEl();
-    if (!video) {
-      showToast("Video player not found on page.", true);
-      return;
-    }
+    if (!video) return false;
 
     const audio = document.createElement("audio");
     audio.id = "ts-alt-audio";
@@ -198,7 +292,6 @@
     document.body.appendChild(audio);
     altAudio = audio;
 
-    // Mute original video track while alternate audio is active
     video.muted = true;
     audio.volume = Number.isFinite(video.volume) ? video.volume : 1;
     audio.playbackRate = video.playbackRate || 1;
@@ -214,9 +307,7 @@
     const onLoadedMetadata = () => {
       audio.currentTime = video.currentTime || 0;
       audio.playbackRate = video.playbackRate || 1;
-      if (!video.paused) {
-        audio.play().catch(() => {});
-      }
+      if (!video.paused) audio.play().catch(() => {});
     };
 
     const onPlay = () => {
@@ -225,30 +316,16 @@
       audio.play().catch(() => {});
     };
 
-    const onPause = () => {
-      audio.pause();
-    };
-
-    const onSeek = () => {
-      syncPos();
-    };
-
+    const onPause = () => audio.pause();
+    const onSeek = () => syncPos();
     const onRateChange = () => {
       audio.playbackRate = video.playbackRate || 1;
     };
-
     const onVolumeChange = () => {
       audio.volume = Number.isFinite(video.volume) ? video.volume : 1;
-      if (!video.muted) {
-        // Keep original video track muted so user doesn't hear both tracks
-        video.muted = true;
-      }
+      if (!video.muted) video.muted = true;
     };
-
-    const onWaiting = () => {
-      audio.pause();
-    };
-
+    const onWaiting = () => audio.pause();
     const onPlaying = () => {
       video.muted = true;
       syncPos();
@@ -285,175 +362,296 @@
       video.removeEventListener("waiting", onWaiting);
       video.removeEventListener("playing", onPlaying);
     };
+    return true;
   }
 
   // ---------------------------------------------------------------------------
-  // UI Injection on Scene Page
+  // Control Bar UI Construction
   // ---------------------------------------------------------------------------
-  function removeBar() {
+  function cleanupUI() {
     clearInjectedSubtitle();
     clearAltAudio(false);
-    const existing = document.getElementById(BAR_ID);
-    if (existing) existing.remove();
+    document.querySelectorAll(`.${WRAPPER_CLASS}, .ts-fallback-bar`).forEach((el) => el.remove());
+    if (docClickHandler) {
+      document.removeEventListener("click", docClickHandler);
+      docClickHandler = null;
+    }
   }
 
-  function renderBar(sceneId, probe) {
-    const existing = document.getElementById(BAR_ID);
-    if (existing) existing.remove();
+  function createMenuButton({ id, title, iconSvg, initialBadge, menuTitle, items, onSelect }) {
+    const wrap = document.createElement("div");
+    wrap.id = id;
+    wrap.className = `${WRAPPER_CLASS} vjs-control`;
+
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "ts-vjs-trigger";
+    trigger.title = title;
+    trigger.innerHTML = `<span class="ts-vjs-icon">${iconSvg}</span><span class="ts-vjs-badge">${initialBadge}</span>`;
+
+    const menu = document.createElement("div");
+    menu.className = "ts-vjs-menu";
+
+    const header = document.createElement("div");
+    header.className = "ts-vjs-menu-header";
+    header.textContent = menuTitle;
+    menu.appendChild(header);
+
+    const itemEls = [];
+    items.forEach((item) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ts-vjs-menu-item";
+      btn.dataset.value = item.value;
+      if (item.disabled) btn.disabled = true;
+      btn.innerHTML = `<span class="ts-vjs-check"></span><span class="ts-vjs-item-text"></span>`;
+      btn.querySelector(".ts-vjs-item-text").textContent = item.label;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        wrap.classList.remove("ts-open");
+        onSelect(item.value, true);
+      });
+      menu.appendChild(btn);
+      itemEls.push(btn);
+    });
+
+    trigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const wasOpen = wrap.classList.contains("ts-open");
+      closeAllMenus();
+      if (!wasOpen) wrap.classList.add("ts-open");
+    });
+
+    wrap.appendChild(trigger);
+    wrap.appendChild(menu);
+
+    const setSelected = (val, badgeText, active) => {
+      const badgeEl = trigger.querySelector(".ts-vjs-badge");
+      if (badgeEl) badgeEl.textContent = badgeText;
+      wrap.classList.toggle("ts-active", Boolean(active));
+      itemEls.forEach((btn) => {
+        const isSel = btn.dataset.value === String(val);
+        btn.classList.toggle("ts-selected", isSel);
+        btn.querySelector(".ts-vjs-check").textContent = isSel ? "✓" : "";
+      });
+    };
+
+    const setLoading = (loading) => {
+      wrap.classList.toggle("ts-loading", Boolean(loading));
+      const badgeEl = trigger.querySelector(".ts-vjs-badge");
+      if (badgeEl && loading) badgeEl.textContent = "…";
+    };
+
+    return { wrap, setSelected, setLoading };
+  }
+
+  async function mountControls(sceneId, probe, settings) {
+    cleanupUI();
 
     const subs = probe.subtitles || [];
     const audio = probe.audio || [];
     if (subs.length === 0 && audio.length <= 1) return;
 
-    const mountTarget =
-      document.querySelector(".scene-toolbar-group") ||
-      document.querySelector(".scene-toolbar") ||
-      document.querySelector(".scene-tabs .nav-tabs");
-    if (!mountTarget) return;
+    const controlBar = await waitForControlBar(sceneId, 5000);
+    if (getSceneIdFromUrl() !== sceneId) return;
 
-    const bar = document.createElement("div");
-    bar.id = BAR_ID;
-    bar.className = "ts-bar";
+    const fileId = probe.file_id;
+    const saved = getSavedPref(fileId);
+    const defaultAudioIdx = audio.findIndex((a) => a.is_default);
+    const defAudioPos = defaultAudioIdx >= 0 ? defaultAudioIdx : 0;
+    const defaultAudioTrack = audio[defAudioPos] || null;
 
-    const statusEl = document.createElement("span");
-    statusEl.className = "ts-status";
+    let selectedAudioVal = "default";
+    let selectedSubVal = "";
 
-    // Subtitle selector
-    if (subs.length > 0) {
-      const group = document.createElement("div");
-      group.className = "ts-group";
+    let audioCtrl = null;
+    let subCtrl = null;
 
-      const lbl = document.createElement("span");
-      lbl.className = "ts-label";
-      lbl.textContent = "CC:";
+    const selectAudio = async (val, persist) => {
+      if (!audioCtrl) return;
+      if (val === "default") {
+        clearAltAudio(true);
+        selectedAudioVal = "default";
+        audioCtrl.setSelected("default", shortLang(defaultAudioTrack) || "A1", false);
+        if (persist) savePref(fileId, { audio: "default" });
+        return;
+      }
 
-      const sel = document.createElement("select");
-      sel.className = "ts-select";
-      sel.title = "Select embedded subtitle track";
+      const meta = audio.find((a) => String(a.index) === String(val));
+      if (!meta) return;
 
-      const offOpt = document.createElement("option");
-      offOpt.value = "";
-      offOpt.textContent = "Off";
-      sel.appendChild(offOpt);
+      audioCtrl.setLoading(true);
+      try {
+        const out = await runOp({ mode: "audio", scene_id: sceneId, stream_index: Number(val) });
+        if (getSceneIdFromUrl() !== sceneId) return;
+        attachAltAudio(out.url);
+        selectedAudioVal = String(val);
+        audioCtrl.setSelected(selectedAudioVal, shortLang(meta), true);
+        if (persist) savePref(fileId, { audio: selectedAudioVal });
+      } catch (err) {
+        showToast(`Audio track failed: ${err.message}`, true);
+        clearAltAudio(true);
+        selectedAudioVal = "default";
+        audioCtrl.setSelected("default", shortLang(defaultAudioTrack) || "A1", false);
+      } finally {
+        audioCtrl.setLoading(false);
+      }
+    };
 
-      subs.forEach((s) => {
-        const opt = document.createElement("option");
-        opt.value = String(s.index);
-        opt.textContent = formatSubLabel(s);
-        if (!s.supported) opt.disabled = true;
-        sel.appendChild(opt);
-      });
+    const selectSubtitle = async (val, persist) => {
+      if (!subCtrl) return;
+      if (!val) {
+        clearInjectedSubtitle();
+        selectedSubVal = "";
+        subCtrl.setSelected("", "OFF", false);
+        if (persist) savePref(fileId, { subtitle: "" });
+        return;
+      }
 
-      sel.addEventListener("change", async () => {
-        const val = sel.value;
-        if (!val) {
-          clearInjectedSubtitle();
-          statusEl.textContent = "";
-          return;
-        }
-        const meta = subs.find((s) => String(s.index) === val);
-        sel.disabled = true;
-        statusEl.textContent = "Loading subtitles…";
-        try {
-          const out = await runOp({ mode: "subtitle", scene_id: sceneId, stream_index: Number(val) });
-          if (getSceneIdFromUrl() !== sceneId) return;
-          applySubtitle(out.url, meta);
-          statusEl.textContent = "";
-        } catch (err) {
-          showToast(`Subtitle load failed: ${err.message}`, true);
-          sel.value = "";
-          statusEl.textContent = "";
-        } finally {
-          sel.disabled = false;
-        }
-      });
+      const meta = subs.find((s) => String(s.index) === String(val) && s.supported);
+      if (!meta) return;
 
-      group.appendChild(lbl);
-      group.appendChild(sel);
-      bar.appendChild(group);
-    }
+      subCtrl.setLoading(true);
+      try {
+        const out = await runOp({ mode: "subtitle", scene_id: sceneId, stream_index: Number(val) });
+        if (getSceneIdFromUrl() !== sceneId) return;
+        applySubtitle(out.url, meta);
+        selectedSubVal = String(val);
+        subCtrl.setSelected(selectedSubVal, shortLang(meta), true);
+        if (persist) savePref(fileId, { subtitle: selectedSubVal });
+      } catch (err) {
+        showToast(`Subtitle load failed: ${err.message}`, true);
+        clearInjectedSubtitle();
+        selectedSubVal = "";
+        subCtrl.setSelected("", "OFF", false);
+      } finally {
+        subCtrl.setLoading(false);
+      }
+    };
 
-    // Audio selector (only if > 1 audio stream)
+    const nodesToInsert = [];
+
     if (audio.length > 1) {
-      const group = document.createElement("div");
-      group.className = "ts-group";
-
-      const lbl = document.createElement("span");
-      lbl.className = "ts-label";
-      lbl.textContent = "Audio:";
-
-      const sel = document.createElement("select");
-      sel.className = "ts-select";
-      sel.title = "Select embedded audio track";
-
-      // Identify which track is the video's default track (first marked default, or index 0)
-      const defaultIdx = audio.findIndex((a) => a.is_default);
-      const defPos = defaultIdx >= 0 ? defaultIdx : 0;
-
-      audio.forEach((a, i) => {
-        const opt = document.createElement("option");
-        opt.value = i === defPos ? "default" : String(a.index);
-        opt.textContent = formatAudioLabel(a, i === defPos);
-        if (i === defPos) opt.selected = true;
-        sel.appendChild(opt);
+      const items = audio.map((a, i) => ({
+        value: i === defAudioPos ? "default" : String(a.index),
+        label: formatAudioLabel(a, i === defAudioPos),
+      }));
+      audioCtrl = createMenuButton({
+        id: "ts-audio-btn",
+        title: "Select embedded audio track",
+        iconSvg: SVG_AUDIO,
+        initialBadge: shortLang(defaultAudioTrack) || "A1",
+        menuTitle: "Audio Track",
+        items,
+        onSelect: selectAudio,
       });
-
-      sel.addEventListener("change", async () => {
-        const val = sel.value;
-        if (val === "default") {
-          clearAltAudio(true);
-          statusEl.textContent = "";
-          return;
-        }
-        sel.disabled = true;
-        statusEl.textContent = "Preparing audio track…";
-        try {
-          const out = await runOp({ mode: "audio", scene_id: sceneId, stream_index: Number(val) });
-          if (getSceneIdFromUrl() !== sceneId) return;
-          attachAltAudio(out.url);
-          statusEl.textContent = "";
-        } catch (err) {
-          showToast(`Audio track failed: ${err.message}`, true);
-          sel.value = "default";
-          clearAltAudio(true);
-          statusEl.textContent = "";
-        } finally {
-          sel.disabled = false;
-        }
-      });
-
-      group.appendChild(lbl);
-      group.appendChild(sel);
-      bar.appendChild(group);
+      audioCtrl.setSelected("default", shortLang(defaultAudioTrack) || "A1", false);
+      nodesToInsert.push(audioCtrl.wrap);
     }
 
-    bar.appendChild(statusEl);
-    mountTarget.appendChild(bar);
+    if (subs.length > 0) {
+      const items = [{ value: "", label: "Off" }].concat(
+        subs.map((s) => ({
+          value: String(s.index),
+          label: formatSubLabel(s),
+          disabled: !s.supported,
+        }))
+      );
+      subCtrl = createMenuButton({
+        id: "ts-sub-btn",
+        title: "Select embedded subtitle track",
+        iconSvg: SVG_CC,
+        initialBadge: "OFF",
+        menuTitle: "Subtitles",
+        items,
+        onSelect: selectSubtitle,
+      });
+      subCtrl.setSelected("", "OFF", false);
+      nodesToInsert.push(subCtrl.wrap);
+    }
+
+    if (controlBar) {
+      const anchor =
+        controlBar.querySelector(".vjs-picture-in-picture-control") ||
+        controlBar.querySelector(".vjs-fullscreen-control");
+      nodesToInsert.forEach((node) => {
+        if (anchor) controlBar.insertBefore(node, anchor);
+        else controlBar.appendChild(node);
+      });
+    } else {
+      const toolbar =
+        document.querySelector(".scene-toolbar-group") ||
+        document.querySelector(".scene-toolbar") ||
+        document.querySelector(".scene-tabs .nav-tabs");
+      if (!toolbar) return;
+      const fallback = document.createElement("div");
+      fallback.className = "ts-fallback-bar";
+      nodesToInsert.forEach((n) => fallback.appendChild(n));
+      toolbar.appendChild(fallback);
+    }
+
+    docClickHandler = () => closeAllMenus();
+    document.addEventListener("click", docClickHandler);
+
+    // 1. Restore saved audio preference (if any)
+    let effectiveAudioTrack = defaultAudioTrack;
+    if (saved && saved.audio && saved.audio !== "default" && audioCtrl) {
+      const matchAudio = audio.find((a) => String(a.index) === String(saved.audio));
+      if (matchAudio) {
+        effectiveAudioTrack = matchAudio;
+        selectAudio(saved.audio, false);
+      }
+    }
+
+    // 2. Restore saved subtitle preference, OR auto-enable preferred language for foreign audio
+    if (subCtrl) {
+      const hasSavedSub = saved && Object.prototype.hasOwnProperty.call(saved, "subtitle");
+      if (hasSavedSub) {
+        if (saved.subtitle) {
+          const matchSub = subs.find((s) => String(s.index) === String(saved.subtitle) && s.supported);
+          if (matchSub) selectSubtitle(saved.subtitle, false);
+        }
+      } else if (settings.autoSubtitles) {
+        const prefLang = settings.preferredLanguage || "en";
+        const audioLang = effectiveAudioTrack?.language || "";
+        // Only auto-enable if audio language is determined and differs from preferred language
+        if (audioLang && audioLang !== prefLang) {
+          const matchingSubs = subs.filter((s) => s.supported && s.language === prefLang);
+          if (matchingSubs.length > 0) {
+            // Prefer non-forced full subtitle track over forced
+            const best =
+              matchingSubs.find((s) => !s.is_forced && s.is_default) ||
+              matchingSubs.find((s) => !s.is_forced) ||
+              matchingSubs[0];
+            selectSubtitle(String(best.index), false);
+          }
+        }
+      }
+    }
   }
 
   async function checkPage() {
     const sceneId = getSceneIdFromUrl();
     if (!sceneId) {
       activeSceneId = null;
-      removeBar();
+      cleanupUI();
       return;
     }
-    if (sceneId === activeSceneId && document.getElementById(BAR_ID)) return;
+    if (sceneId === activeSceneId && document.querySelector(`.${WRAPPER_CLASS}`)) return;
 
     activeSceneId = sceneId;
-    removeBar();
+    cleanupUI();
 
     try {
-      const probe = await runOp({ mode: "probe", scene_id: sceneId });
+      const [probe, settings] = await Promise.all([
+        runOp({ mode: "probe", scene_id: sceneId }),
+        getPluginSettings(),
+      ]);
       if (getSceneIdFromUrl() !== sceneId) return;
       if (!probe || ((probe.subtitles || []).length === 0 && (probe.audio || []).length <= 1)) {
         return;
       }
-      setTimeout(() => {
-        if (getSceneIdFromUrl() === sceneId) {
-          renderBar(sceneId, probe);
-        }
-      }, 300);
+      await mountControls(sceneId, probe, settings);
     } catch {
       // ignore transient errors during navigation
     }
