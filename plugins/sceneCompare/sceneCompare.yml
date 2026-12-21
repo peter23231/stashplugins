@@ -1,6 +1,6 @@
 name: Scene Compare
 description: Side-by-side synchronized video comparison for scenes with multiple files, with safe one-click deletion of the worse file.
-version: 0.2.0
+version: 0.2.1
 exec:
   - python3
   - "{pluginDir}/backend.py"

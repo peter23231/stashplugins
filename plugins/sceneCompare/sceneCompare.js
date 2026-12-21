@@ -770,13 +770,14 @@
         return Math.max(0, Math.min(dur, t));
       };
 
-      const programmaticSeek = (video, key, targetTime) => {
+      const programmaticSeek = (video, key, targetTime, force) => {
         const clamped = clampTime(video, targetTime);
         if (video.readyState < 1) {
           pendingSeek[key] = clamped;
           return;
         }
-        if (Math.abs(video.currentTime - clamped) <= 0.04) return;
+        const eps = force ? 0.001 : 0.04;
+        if (Math.abs(video.currentTime - clamped) <= eps) return;
         echo[key].seekTarget = clamped;
         echo[key].seekAt = performance.now();
         video.currentTime = clamped;
@@ -945,10 +946,10 @@
       vA.volume = this.volume;
       vB.volume = this.volume;
 
-      this._programmaticSeekBoth = (targetA) => {
-        programmaticSeek(vA, "A", targetA);
+      this._programmaticSeekBoth = (targetA, force) => {
+        programmaticSeek(vA, "A", targetA, force);
         if (this.syncLocked) {
-          programmaticSeek(vB, "B", targetA + this.offsetB);
+          programmaticSeek(vB, "B", targetA + this.offsetB, force);
         }
         updateMasterTime(targetA);
       };
@@ -1016,8 +1017,8 @@
       }
     }
 
-    _seekBoth(targetA) {
-      if (this._programmaticSeekBoth) this._programmaticSeekBoth(targetA);
+    _seekBoth(targetA, force) {
+      if (this._programmaticSeekBoth) this._programmaticSeekBoth(targetA, force);
     }
 
     _togglePlay() {
@@ -1055,7 +1056,8 @@
         vA.pause();
         vB.pause();
         const fps = this._getFile(this.leftId)?.frame_rate || 30;
-        this._seekBoth(vA.currentTime + dir / fps);
+        const delta = Math.max(1 / fps, 0.016);
+        this._seekBoth(vA.currentTime + dir * delta, true);
       };
       this.el.querySelector("#sc-frame-back")?.addEventListener("click", () => stepFrame(-1));
       this.el.querySelector("#sc-frame-fwd")?.addEventListener("click", () => stepFrame(1));
@@ -1219,7 +1221,8 @@
         vA.pause();
         vB.pause();
         const fps = this._getFile(this.leftId)?.frame_rate || 30;
-        this._seekBoth(vA.currentTime + (e.key === "." ? 1 : -1) / fps);
+        const delta = Math.max(1 / fps, 0.016);
+        this._seekBoth(vA.currentTime + (e.key === "." ? 1 : -1) * delta, true);
       }
     }
 
