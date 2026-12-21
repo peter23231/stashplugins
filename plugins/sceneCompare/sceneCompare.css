@@ -147,6 +147,8 @@
 }
 
 /* Analysis Summary & Multi-File Table Panel */
+.sc-analysis-panel[hidden] { display: none; }
+
 .sc-analysis-panel {
   background: #13161f;
   border-bottom: 1px solid #2b3040;
@@ -688,3 +690,18 @@
   color: #c1d4eb;
   font-variant-numeric: tabular-nums;
 }
+
+.sc-pane-header [data-choice-file] { display: none; }
+.sc-body:has(.sc-choice) [data-choice-file] {
+  display: block;
+  min-height: 20px;
+  line-height: 20px;
+  border-top: 3px solid transparent;
+  padding-top: 4px;
+}
+.sc-pane-header [data-choice-file]:not(:empty) {
+  border-top-color: #62e6be;
+}
+.sc-pane-header [data-choice-file]:has(.sc-choice-pending) { border-color: #ffd28a; }
+.sc-badge.sc-choice { background: #62e6be; color: #092d26; }
+.sc-badge.sc-choice-pending { background: #ffd28a; color: #402500; }

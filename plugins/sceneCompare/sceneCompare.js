@@ -95,12 +95,19 @@
     higher_resolution_with_measured_detail: "Higher resolution with more measured edge detail.",
   };
 
-  function formatRecommendationSummary(rec, filesById) {
+  function filePosition(id, leftId, rightId) {
+    const stacked = globalThis.matchMedia?.("(max-width: 900px)").matches;
+    if (String(id) === String(leftId)) return stacked ? "A · Top" : "A · Left";
+    if (String(id) === String(rightId)) return stacked ? "B · Bottom" : "B · Right";
+    return `File #${id}`;
+  }
+
+  function formatRecommendationSummary(rec, filesById, leftId, rightId) {
     if (!rec) return {
       tone: "neutral", headline: "Choose two files to compare",
       detail: "Compare A/B checks each file’s integrity and samples picture, motion and sound for the selected pair.",
     };
-    const name = (id) => filesById[String(id)]?.basename || `File #${id}`;
+    const name = (id) => [filePosition(id, leftId, rightId), filesById[String(id)]?.basename].filter(Boolean).join(" — ");
     const detail = (rec.reason_codes || []).map(code => reasons[code]).filter(Boolean);
     const pending = rec.untested_pairs || [];
     if (pending.length && !rec.reason_codes?.includes("footage_not_compared")) {
@@ -434,6 +441,7 @@
       this.analysisCancelled = false;
       this._activeJobId = null;
       this.showDetails = false;
+      this.analysisExpanded = true;
       this.tableSorted = false;
 
       this.allScenes = [];
@@ -468,6 +476,16 @@
       document.addEventListener("keydown", this._onKeyDown);
       window.addEventListener("beforeunload", this._onBeforeUnload);
 
+      this.layoutQuery = globalThis.matchMedia?.("(max-width: 900px)");
+      this.onLayoutChange = () => {
+        if (!this.el.querySelector("#sc-analysis-panel")) return;
+        for (const slot of this.el.querySelectorAll("[data-player-position]")) {
+          slot.textContent = filePosition(slot.dataset.playerPosition, this.leftId, this.rightId);
+        }
+        this._updateAnalysisPanelInPlace();
+        if (this.confirmDeleteSide) this._renderConfirmBars();
+      };
+      this.layoutQuery?.addEventListener("change", this.onLayoutChange);
       this.init();
     }
 
@@ -657,7 +675,7 @@
       return null;
     }
 
-    _headerHtml() {
+    _headerHtml(withAnalysis = false) {
       const title = this.scene?.title || (this.sceneId ? `Scene #${this.sceneId}` : "Scene Compare");
       const activeQueue = this.queue;
       const prev = this._getAdjacentScene(-1);
@@ -713,6 +731,7 @@
             ${queueHtml}
           </div>
           <div class="sc-header-right">
+            ${withAnalysis ? `<button type="button" class="sc-btn" id="sc-toggle-analysis" aria-controls="sc-analysis-panel" aria-expanded="${this.analysisExpanded}">${this.analysisExpanded ? "Hide analysis" : "Show analysis"}</button>` : ""}
             ${acceptBtnHtml}
             ${
               this.sceneId
@@ -743,12 +762,21 @@
       return `<span class="sc-ev-badge">Metadata only</span>`;
     }
 
+    _preferenceBadge(fid) {
+      const scene = this.analysis?.recommendation;
+      const pair = this._getActivePairReport()?.recommendation;
+      const rec = scene?.decision === "prefer_file" ? scene : pair;
+      if (rec?.decision !== "prefer_file" || String(rec.preferred_file_id) !== String(fid)) return "";
+      const label = rec === scene ? "Preferred" : "Preferred in pair";
+      return `<span class="sc-badge sc-choice${rec.provisional ? " sc-choice-pending" : ""}">${rec.provisional ? "Provisional · " : ""}${label}</span>`;
+    }
+
     _analysisPanelInnerHtml() {
       const files = this.scene?.files || [];
       const filesById = Object.fromEntries(files.map((f) => [String(f.id), f]));
       const repFiles = this.analysis?.files || {};
       const rec = this.analysis?.recommendation || null;
-      const summary = formatRecommendationSummary(rec, filesById);
+      const summary = formatRecommendationSummary(rec, filesById, this.leftId, this.rightId);
       const pairAlign = this._getActivePairOffset();
       const pairRep = this._getActivePairReport();
       const noFfmpeg = !this.binaries?.ffmpeg || !this.binaries?.ffprobe;
@@ -829,7 +857,8 @@
               </td>
               <td title="${escHtml(f.path)}">
                 ${isPrimary ? `<span class="sc-badge sc-badge-primary">Primary</span> ` : ""}
-                <strong>${escHtml(f.basename)}</strong>
+                ${this._preferenceBadge(fid)}
+                <strong>${escHtml(f.basename)}</strong> <small>#${escHtml(fid)}</small>
               </td>
               <td>${escHtml(covText)}
                 ${missingTail > 1 ? `<strong class="sc-metric">Possible gap · ${fmtTime(missingTail)}</strong>` : ""}
@@ -850,14 +879,14 @@
 
       const pic = pairRep?.picture_samples;
       const pairSummary = pairRep?.recommendation
-        ? formatRecommendationSummary(pairRep.recommendation, filesById) : null;
+        ? formatRecommendationSummary(pairRep.recommendation, filesById, this.leftId, this.rightId) : null;
       const pairStats = [
         pairAlign ? `Sync ${fmtOffset(pairAlign.offset)} · ${pairAlign.align.confidence} confidence` : null,
         pic?.state === "done" ? `${pic.sample_count} picture samples` : null,
         pairRep?.audio?.state === "done" ? `Audio tracks ${pairRep.audio.track_count_a} / ${pairRep.audio.track_count_b}` : null,
       ].filter(Boolean);
       const pending = (rec?.untested_pairs || []).map(([a,b]) =>
-        `<button class="sc-btn sc-btn-sm" data-pair-a="${escHtml(a)}" data-pair-b="${escHtml(b)}">Select ${escHtml(filesById[a]?.basename)} ↔ ${escHtml(filesById[b]?.basename)}</button>`
+        `<button class="sc-btn sc-btn-sm" data-pair-a="${escHtml(a)}" data-pair-b="${escHtml(b)}">Select #${escHtml(a)} ${escHtml(filesById[a]?.basename)} ↔ #${escHtml(b)} ${escHtml(filesById[b]?.basename)}</button>`
       ).join("");
       const detailsHtml = this.showDetails
         ? `<div class="sc-summary-details">
@@ -925,6 +954,9 @@
       const panel = this.el.querySelector("#sc-analysis-panel");
       if (!panel) return;
       panel.innerHTML = this._analysisPanelInnerHtml();
+      for (const slot of this.el.querySelectorAll("[data-choice-file]")) {
+        slot.innerHTML = this._preferenceBadge(slot.dataset.choiceFile);
+      }
       this._bindAnalysisPanelEvents();
       this._updateLoudnessButton();
     }
@@ -954,11 +986,7 @@
         this._updateAnalysisPanelInPlace();
       });
       this.el.querySelector("#sc-swap-ab")?.addEventListener("click", () => {
-        const tmp = this.leftId;
-        this.leftId = this.rightId;
-        this.rightId = tmp;
-        this.offsetB = computeOffsetOnSwap(this.offsetB);
-        this._render();
+        this._assignPane("left", this.rightId);
       });
       this.el.querySelector("#sc-sort-table")?.addEventListener("click", () => {
         this.tableSorted = !this.tableSorted;
@@ -981,17 +1009,7 @@
 
       this.el.querySelectorAll("[data-assign]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          const side = btn.dataset.assign;
-          const fid = btn.dataset.fid;
-          if (side === "left" && fid !== this.leftId) {
-            this.leftId = fid;
-            this.offsetB = 0; // clear offset when changing pairs
-            this._render();
-          } else if (side === "right" && fid !== this.rightId) {
-            this.rightId = fid;
-            this.offsetB = 0;
-            this._render();
-          }
+          this._assignPane(btn.dataset.assign, btn.dataset.fid);
         });
       });
 
@@ -1254,7 +1272,7 @@
                   (f, i) =>
                     `<option value="${escHtml(f.id)}" ${
                       String(f.id) === fid ? "selected" : ""
-                    }>${i === 0 ? "[Primary] " : ""}${escHtml(f.basename)} (${f.width}x${f.height})</option>`
+                    }>#${escHtml(f.id)} ${i === 0 ? "[Primary] " : ""}${escHtml(f.basename)} (${f.width}x${f.height})</option>`
                 )
                 .join("")}
             </select>`
@@ -1266,10 +1284,11 @@
       return `
         <div class="sc-pane" data-side="${side}">
           <div class="sc-pane-header">
+            <div data-choice-file="${escHtml(fid)}">${this._preferenceBadge(fid)}</div>
             <div class="sc-pane-top-row">
               <div class="sc-pane-label">
                 <span class="sc-badge ${isPrimary ? "sc-badge-primary" : "sc-badge-secondary"}">
-                  ${side === "left" ? "A · " : "B · "}${isPrimary ? "Primary" : "Secondary"}
+                  <span data-player-position="${escHtml(fid)}">${filePosition(fid, this.leftId, this.rightId)}</span> · ${isPrimary ? "Primary" : "Secondary"}
                 </span>
                 ${fileSelect}
               </div>
@@ -1312,8 +1331,8 @@
       const maxDur = Math.max(leftFile.duration || 0, rightFile.duration || 0, 1);
 
       this.el.innerHTML = `
-        ${this._headerHtml()}
-        <div class="sc-analysis-panel" id="sc-analysis-panel">
+        ${this._headerHtml(true)}
+        <div class="sc-analysis-panel" id="sc-analysis-panel" ${this.analysisExpanded ? "" : "hidden"}>
           ${this._analysisPanelInnerHtml()}
         </div>
         <div class="sc-body">
@@ -1385,6 +1404,13 @@
     }
 
     _bindHeaderEvents() {
+      this.el.querySelector("#sc-toggle-analysis")?.addEventListener("click", (event) => {
+        const panel = this.el.querySelector("#sc-analysis-panel");
+        this.analysisExpanded = !this.analysisExpanded;
+        panel.hidden = !this.analysisExpanded;
+        event.currentTarget.setAttribute("aria-expanded", String(this.analysisExpanded));
+        event.currentTarget.textContent = this.analysisExpanded ? "Hide analysis" : "Show analysis";
+      });
       this.el.querySelector("#sc-tab-review")?.addEventListener("click", () => {
         if (this.viewMode === "review") return;
         this.viewMode = "review";
@@ -1479,14 +1505,21 @@
       await this.loadScene(pick.id, false);
     }
 
+    _assignPane(side, fid) {
+      const [target, other] = side === "left" ? ["leftId", "rightId"] : ["rightId", "leftId"];
+      if (this[target] === fid) return;
+      const swapping = this[other] === fid;
+      if (swapping) this[other] = this[target];
+      this[target] = fid;
+      this.offsetB = swapping ? computeOffsetOnSwap(this.offsetB) : 0;
+      this.confirmDeleteSide = null;
+      this._render();
+    }
+
     _bindPaneEvents() {
       this.el.querySelectorAll(".sc-file-select").forEach((sel) => {
         sel.addEventListener("change", (e) => {
-          const side = e.target.dataset.side;
-          if (side === "left") this.leftId = e.target.value;
-          else this.rightId = e.target.value;
-          this.offsetB = 0; // clear offset when changing pairs
-          this._render();
+          this._assignPane(e.target.dataset.side, e.target.value);
         });
       });
 
@@ -1538,7 +1571,7 @@
                   (s) =>
                     `<option value="${escHtml(s.id)}" ${
                       defaultSucc && String(s.id) === String(defaultSucc.id) ? "selected" : ""
-                    }>${escHtml(s.basename)} (${s.width}x${s.height})</option>`
+                    }>#${escHtml(s.id)} ${escHtml(s.basename)} (${s.width}x${s.height})</option>`
                 )
                 .join("")}
             </select>
@@ -1549,7 +1582,7 @@
       bar.className = "sc-confirm-bar";
       bar.innerHTML = `
         <div class="sc-confirm-row">
-          <span>Permanently delete <strong>${escHtml(file.basename)}</strong> (${fmtBytes(file.size)}) from disk?</span>
+          <span>Permanently delete <strong>${filePosition(targetId, this.leftId, this.rightId)} · #${escHtml(targetId)} — ${escHtml(file.basename)}</strong> (${fmtBytes(file.size)}) from disk?</span>
           <div style="display:flex;gap:6px;flex-shrink:0;">
             <button class="sc-btn sc-btn-danger" data-action="confirm-delete" data-side="${side}">Yes, Delete</button>
             <button class="sc-btn" data-action="cancel-delete">Cancel</button>
@@ -2117,6 +2150,7 @@
     }
 
     _onKeyDown(e) {
+      if (e.target?.id === "sc-toggle-analysis" && e.key === " ") return;
       if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
       if (e.key === " ") {
         e.preventDefault();
@@ -2159,6 +2193,7 @@
 
     destroy() {
       this.destroyed = true;
+      this.layoutQuery?.removeEventListener("change", this.onLayoutChange);
       this.analysisCancelled = true;
       if (this._activeJobId) {
         runOp({ mode: "cancel", job_id: this._activeJobId }).catch(() => {});
