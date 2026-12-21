@@ -1,16 +1,234 @@
 (function () {
   "use strict";
 
-  const PluginApi = window.PluginApi;
-  if (!PluginApi) return;
-
-  const React = PluginApi.React;
   const PLUGIN_ID = "sceneCompare";
   const ROUTE_PATH = "/plugins/scene-compare";
   const BUTTON_ID = "sc-compare-trigger-btn";
   const ACCEPTED_STORAGE_KEY = "stash_scene_compare_accepted_v1";
   const VOLUME_STORAGE_KEY = "stash_scene_compare_volume_v1";
 
+  // ---------------------------------------------------------------------------
+  // Pure State / Logic Helpers (exported for automated Node tests as well)
+  // ---------------------------------------------------------------------------
+  function computeSceneFilesFingerprint(files) {
+    if (!Array.isArray(files) || !files.length) return "";
+    return files
+      .map((f) => `${String(f.id)}:${f.size ?? ""}`)
+      .sort()
+      .join("|");
+  }
+
+  function isAcceptedEntryValid(entry, sceneFiles) {
+    if (!entry) return false;
+    // Legacy entries without fileFingerprint remain valid until scene files change on re-accept
+    if (!entry.fileFingerprint) return true;
+    const cur = computeSceneFilesFingerprint(sceneFiles);
+    if (!cur) return true;
+    return entry.fileFingerprint === cur;
+  }
+
+  function computeOffsetOnSwap(offsetB) {
+    if (!Number.isFinite(offsetB) || offsetB === 0) return 0;
+    return Math.round(-offsetB * 1000) / 1000;
+  }
+
+  function chooseDefaultSuccessor(files, deletingId, analysisFiles) {
+    const survivors = (files || []).filter((f) => String(f.id) !== String(deletingId));
+    if (!survivors.length) return null;
+    if (!analysisFiles) return survivors[0];
+
+    const score = (f) => {
+      const rep = analysisFiles[String(f.id)] || {};
+      const integrity = rep.full || rep.quick;
+      const finding = integrity?.finding;
+      let healthRank = 1; // unchecked
+      if (finding === "no_issue_detected") healthRank = rep.full ? 3 : 2;
+      else if (finding === "suspect" || finding === "inconclusive") healthRank = 0;
+      else if (finding === "damaged") healthRank = -2;
+      const px = (f.width || 0) * (f.height || 0);
+      return [healthRank, px];
+    };
+
+    return survivors.slice().sort((a, b) => {
+      const sa = score(a);
+      const sb = score(b);
+      if (sb[0] !== sa[0]) return sb[0] - sa[0];
+      return sb[1] - sa[1];
+    })[0];
+  }
+
+  function formatRecommendationSummary(rec, filesById) {
+    if (!rec) return { tone: "neutral", headline: "Run Quick Check or Verify Full to inspect completeness.", detail: "" };
+    const prov = rec.provisional ? "Provisional: " : "";
+    const prefFile = rec.preferred_file_id ? filesById[String(rec.preferred_file_id)] : null;
+    const prefName = prefFile ? prefFile.basename : rec.preferred_file_id ? `File #${rec.preferred_file_id}` : "";
+
+    if (rec.decision === "identical") {
+      return {
+        tone: "prefer",
+        headline: `Verified byte-identical copies.`,
+        detail: "SHA-256 hashes match exactly.",
+      };
+    }
+    if (rec.decision === "prefer_file") {
+      const reasons = (rec.reason_codes || []).join(", ");
+      const damaged = (rec.damaged_file_ids || []).length > 0;
+      return {
+        tone: damaged ? "damaged" : "prefer",
+        headline: `${prov}Prefer ${prefName}`,
+        detail: damaged
+          ? `Confirmed damage detected on another copy (${reasons}). Verify unmatched content before deleting.`
+          : `Lead on measured evidence (${reasons}).`,
+      };
+    }
+    if (rec.decision === "similar_in_samples") {
+      const smaller = rec.smaller_file_id ? filesById[String(rec.smaller_file_id)] : null;
+      const saved = rec.space_saved_bytes ? fmtBytes(rec.space_saved_bytes) : "";
+      return {
+        tone: "neutral",
+        headline: `${prov}Similar in checked samples.`,
+        detail: smaller && saved ? `Keeping ${smaller.basename} saves ${saved}.` : "No clear sampled advantage.",
+      };
+    }
+    return {
+      tone: "warn",
+      headline: `${prov}Review manually.`,
+      detail: (rec.reason_codes || []).length
+        ? `Reasons: ${(rec.reason_codes || []).join(", ")}.`
+        : "Insufficient or conflicting evidence.",
+    };
+  }
+
+  async function executeSafeDelete({
+    sceneId,
+    targetId,
+    successorId,
+    expectedFiles,
+    gqlFn,
+    cleanupFn,
+    fetchSceneFn,
+  }) {
+    // 1. Recheck live scene membership & primary before mutating
+    const freshScene = await fetchSceneFn(sceneId);
+    const freshFiles = freshScene?.files || [];
+    const expectedIds = (expectedFiles || []).map((f) => String(f.id)).sort().join(",");
+    const freshIds = freshFiles.map((f) => String(f.id)).sort().join(",");
+    const expectedPrimary = expectedFiles?.[0] ? String(expectedFiles[0].id) : null;
+    const freshPrimary = freshFiles[0] ? String(freshFiles[0].id) : null;
+
+    if (expectedIds !== freshIds || expectedPrimary !== freshPrimary) {
+      return { ok: false, stage: "stale_state", error: "Scene files or primary changed; confirmation discarded." };
+    }
+
+    await cleanupFn(sceneId).catch(() => {});
+
+    const isPrimary = freshPrimary === String(targetId);
+    let promoted = false;
+    if (isPrimary) {
+      if (!successorId || !freshFiles.some((f) => String(f.id) === String(successorId))) {
+        return { ok: false, stage: "invalid_successor", error: "Selected successor primary file is no longer present." };
+      }
+      try {
+        await gqlFn(
+          `mutation PromoteBeforeDelete($id: ID!, $primary: ID!) {
+            sceneUpdate(input: { id: $id, primary_file_id: $primary }) { id }
+          }`,
+          { id: String(sceneId), primary: String(successorId) }
+        );
+        promoted = true;
+      } catch (err) {
+        return { ok: false, stage: "promote_failed", error: `Primary promotion failed; deletion aborted: ${err.message}` };
+      }
+    }
+
+    try {
+      await gqlFn(
+        `mutation DeleteComparedFile($ids: [ID!]!) {
+          deleteFiles(ids: $ids)
+        }`,
+        { ids: [String(targetId)] }
+      );
+      return { ok: true, promoted };
+    } catch (err) {
+      return {
+        ok: false,
+        stage: promoted ? "delete_failed_after_promote" : "delete_failed",
+        promoted,
+        error: promoted
+          ? `Primary was promoted to #${successorId}, but file deletion failed: ${err.message}`
+          : `Delete failed: ${err.message}`,
+      };
+    }
+  }
+
+  function fmtBytes(bytes) {
+    if (!bytes && bytes !== 0) return "—";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let val = bytes;
+    let i = 0;
+    while (val >= 1024 && i < units.length - 1) {
+      val /= 1024;
+      i++;
+    }
+    return `${val.toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
+  }
+
+  function fmtBitrate(bps) {
+    if (!bps) return "—";
+    if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(2)} Mbps`;
+    return `${Math.round(bps / 1000)} kbps`;
+  }
+
+  function fmtTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "0:00";
+    const s = Math.floor(sec % 60);
+    const m = Math.floor((sec / 60) % 60);
+    const h = Math.floor(sec / 3600);
+    if (h > 0) {
+      return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    }
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function fmtOffset(sec) {
+    if (!Number.isFinite(sec) || Math.abs(sec) < 0.0005) return "+0.0s";
+    const sign = sec >= 0 ? "+" : "";
+    const decimals = Math.abs(Math.round(sec * 10) / 10 - sec) < 0.002 ? 1 : 3;
+    return `${sign}${sec.toFixed(decimals)}s`;
+  }
+
+  function escHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // Export testable core for Node/DOM unit tests without requiring window.PluginApi
+  if (typeof globalThis !== "undefined") {
+    globalThis.__SceneCompareTestAPI = {
+      computeSceneFilesFingerprint,
+      isAcceptedEntryValid,
+      computeOffsetOnSwap,
+      chooseDefaultSuccessor,
+      formatRecommendationSummary,
+      executeSafeDelete,
+      fmtBytes,
+      fmtBitrate,
+      fmtTime,
+      fmtOffset,
+    };
+  }
+
+  if (typeof window === "undefined" || !window.PluginApi) return;
+
+  const PluginApi = window.PluginApi;
+  const React = PluginApi.React;
+
+  // ---------------------------------------------------------------------------
+  // Local Storage Helpers
+  // ---------------------------------------------------------------------------
   function loadAcceptedMap() {
     try {
       const raw = localStorage.getItem(ACCEPTED_STORAGE_KEY);
@@ -116,52 +334,13 @@
             files {
               id
               basename
+              size
             }
           }
         }
       }`
     );
     return data.findScenes;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Formatters & Utilities
-  // ---------------------------------------------------------------------------
-  function fmtBytes(bytes) {
-    if (!bytes && bytes !== 0) return "—";
-    const units = ["B", "KB", "MB", "GB", "TB"];
-    let val = bytes;
-    let i = 0;
-    while (val >= 1024 && i < units.length - 1) {
-      val /= 1024;
-      i++;
-    }
-    return `${val.toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
-  }
-
-  function fmtBitrate(bps) {
-    if (!bps) return "—";
-    if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(2)} Mbps`;
-    return `${Math.round(bps / 1000)} kbps`;
-  }
-
-  function fmtTime(sec) {
-    if (!Number.isFinite(sec) || sec < 0) return "0:00";
-    const s = Math.floor(sec % 60);
-    const m = Math.floor((sec / 60) % 60);
-    const h = Math.floor(sec / 3600);
-    if (h > 0) {
-      return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-    }
-    return `${m}:${String(s).padStart(2, "0")}`;
-  }
-
-  function escHtml(str) {
-    return String(str || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
   }
 
   function showToast(msg, isError) {
@@ -171,7 +350,7 @@
     el.className = `sc-toast${isError ? " sc-toast-error" : ""}`;
     el.textContent = msg;
     document.body.appendChild(el);
-    setTimeout(() => el.remove(), 3500);
+    setTimeout(() => el.remove(), 4000);
   }
 
   function getQuerySceneId() {
@@ -187,7 +366,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Compare Page View Controller (mounted inside native Stash route)
+  // Compare Page View Controller
   // ---------------------------------------------------------------------------
   class CompareView {
     constructor(containerEl) {
@@ -196,9 +375,18 @@
       this.scene = null;
       this.streams = {};
       this.audioInfo = {};
+      this.missingIds = [];
+      this.binaries = { ffmpeg: true, ffprobe: true };
+      this.analysis = null; // versioned report from backend analyze
+      this.analysisBusy = false;
+      this.analysisStatus = "";
+      this.analysisCancelled = false;
+      this.showDetails = false;
+      this.tableSorted = false;
+
       this.allScenes = [];
       this.acceptedMap = loadAcceptedMap();
-      this.viewMode = "review"; // 'review' | 'accepted'
+      this.viewMode = "review";
       this.leftId = null;
       this.rightId = null;
       this.offsetB = 0;
@@ -206,11 +394,19 @@
       this.audioMode = "left";
       this.volume = loadSavedVolume();
       this.playbackRate = 1;
+      this.zoomLevel = 1;
+      this.loopActive = false;
+      this.loopStart = 0;
+      this.loudnessMatch = false;
       this.confirmDeleteSide = null;
       this.busy = false;
       this.destroyed = false;
 
+      this._loadToken = 0;
       this._driftTimer = null;
+      this._loopTimer = null;
+      this._audioCtx = null;
+      this._gainNodeB = null;
       this._programmaticSeekBoth = null;
       this._programmaticTogglePlay = null;
       this._programmaticSetVolume = null;
@@ -223,12 +419,24 @@
       this.init();
     }
 
+    _isSceneAccepted(sceneObj) {
+      const entry = this.acceptedMap[String(sceneObj.id)];
+      if (!entry) return false;
+      if (!isAcceptedEntryValid(entry, sceneObj.files)) {
+        // Reopen automatically if file membership or sizes changed
+        delete this.acceptedMap[String(sceneObj.id)];
+        saveAcceptedMap(this.acceptedMap);
+        return false;
+      }
+      return true;
+    }
+
     get reviewScenes() {
-      return this.allScenes.filter((s) => !this.acceptedMap[String(s.id)]);
+      return this.allScenes.filter((s) => !this._isSceneAccepted(s));
     }
 
     get acceptedScenes() {
-      return this.allScenes.filter((s) => Boolean(this.acceptedMap[String(s.id)]));
+      return this.allScenes.filter((s) => this._isSceneAccepted(s));
     }
 
     get queue() {
@@ -244,7 +452,8 @@
 
         const requestedId = getQuerySceneId();
         if (requestedId) {
-          if (this.acceptedMap[String(requestedId)]) {
+          const found = this.allScenes.find((s) => String(s.id) === String(requestedId));
+          if (found && this._isSceneAccepted(found)) {
             this.viewMode = "accepted";
           }
           await this.loadScene(requestedId, false);
@@ -266,13 +475,23 @@
 
     async loadScene(sceneId, refreshQueue) {
       if (this.destroyed) return;
+      const token = ++this._loadToken;
       const prevSceneId = this.sceneId;
       this.sceneId = String(sceneId);
       setQuerySceneId(this.sceneId);
 
+      this.analysisCancelled = true;
+      this.analysisBusy = false;
+      this.analysisStatus = "";
+      this.analysis = null;
       this.confirmDeleteSide = null;
       this.offsetB = 0;
+      this.zoomLevel = 1;
+      this.loopActive = false;
+      this.loudnessMatch = false;
+      this.tableSorted = false;
       this._stopDriftTimer();
+      this._stopLoopTimer();
       this._releaseVideos();
       this._renderLoading(`Preparing streams for Scene #${this.sceneId}…`);
 
@@ -286,12 +505,11 @@
           runOp({ mode: "prepare", scene_id: this.sceneId }),
           refreshQueue ? fetchMultiFileScenes().catch(() => null) : Promise.resolve(null),
         ]);
-        if (this.destroyed) return;
+        if (this.destroyed || token !== this._loadToken) return;
 
         if (queueData && queueData.scenes) {
           this.allScenes = queueData.scenes;
         }
-
         if (!scene) {
           this._renderMessage(`Scene #${this.sceneId} not found.`);
           return;
@@ -300,6 +518,8 @@
         this.scene = scene;
         this.streams = (prep && prep.streams) || {};
         this.audioInfo = (prep && prep.audio_info) || {};
+        this.missingIds = (prep && prep.missing) || [];
+        this.binaries = (prep && prep.binaries) || { ffmpeg: true, ffprobe: true };
 
         const files = scene.files || [];
         if (files.length < 2) {
@@ -310,8 +530,17 @@
         this.leftId = String(files[0].id);
         this.rightId = String(files[1].id);
         this._render();
+
+        // Load any already-cached analysis for this scene without running heavy decodes
+        runOp({ mode: "analyze", scene_id: this.sceneId, check: "recommend" })
+          .then((rep) => {
+            if (this.destroyed || token !== this._loadToken) return;
+            this.analysis = rep;
+            this._updateAnalysisPanelInPlace();
+          })
+          .catch(() => {});
       } catch (err) {
-        if (!this.destroyed) {
+        if (!this.destroyed && token === this._loadToken) {
           this._renderMessage(`Failed to load scene: ${err.message}`);
         }
       }
@@ -337,6 +566,11 @@
           v.load();
         }
       });
+      if (this._audioCtx) {
+        this._audioCtx.close().catch(() => {});
+        this._audioCtx = null;
+        this._gainNodeB = null;
+      }
     }
 
     _getAdjacentScene(delta) {
@@ -346,6 +580,28 @@
       const nextIdx = idx + delta;
       if (nextIdx < 0 || nextIdx >= this.queue.length) return null;
       return this.queue[nextIdx];
+    }
+
+    _getActivePairReport() {
+      if (!this.analysis?.pairs || !this.leftId || !this.rightId) return null;
+      return (
+        this.analysis.pairs[`${this.leftId}:${this.rightId}`] ||
+        this.analysis.pairs[`${this.rightId}:${this.leftId}`] ||
+        null
+      );
+    }
+
+    _getActivePairOffset() {
+      if (!this.analysis?.pairs || !this.leftId || !this.rightId) return null;
+      const direct = this.analysis.pairs[`${this.leftId}:${this.rightId}`]?.align;
+      if (direct && direct.offset_sec !== null && direct.offset_sec !== undefined) {
+        return { offset: direct.offset_sec, align: direct };
+      }
+      const rev = this.analysis.pairs[`${this.rightId}:${this.leftId}`]?.align;
+      if (rev && rev.offset_sec !== null && rev.offset_sec !== undefined) {
+        return { offset: computeOffsetOnSwap(rev.offset_sec), align: rev };
+      }
+      return null;
     }
 
     _headerHtml() {
@@ -393,7 +649,7 @@
         this.sceneId && (this.scene?.files?.length || 0) > 1
           ? isAccepted
             ? `<button class="sc-btn" id="sc-toggle-accept" title="Move back to To Review list">↩ Un-accept</button>`
-            : `<button class="sc-btn sc-btn-accept" id="sc-toggle-accept" title="Mark this multi-file scene as an accepted duplicate and hide it from To Review">✓ Accept Duplicate</button>`
+            : `<button class="sc-btn sc-btn-accept" id="sc-toggle-accept" title="Mark as accepted duplicate and hide from To Review">✓ Accept Duplicate</button>`
           : "";
 
       return `
@@ -414,6 +670,446 @@
           </div>
         </div>
       `;
+    }
+
+    _evidenceBadgeHtml(fileRep) {
+      if (!fileRep) return `<span class="sc-ev-badge">Unchecked</span>`;
+      if (fileRep.probe?.state === "failed") return `<span class="sc-ev-badge sc-ev-damaged">Unavailable</span>`;
+      const full = fileRep.full;
+      const quick = fileRep.quick;
+      if (full && full.state === "done") {
+        if (full.finding === "no_issue_detected") return `<span class="sc-ev-badge sc-ev-ok">Full: OK</span>`;
+        if (full.finding === "damaged") return `<span class="sc-ev-badge sc-ev-damaged">Full: Damaged</span>`;
+        return `<span class="sc-ev-badge sc-ev-suspect">Full: ${escHtml(full.finding)}</span>`;
+      }
+      if (quick && quick.state === "done") {
+        if (quick.finding === "no_issue_detected") return `<span class="sc-ev-badge sc-ev-ok">Sampled: OK</span>`;
+        if (quick.finding === "damaged") return `<span class="sc-ev-badge sc-ev-damaged">Sampled: Damaged</span>`;
+        return `<span class="sc-ev-badge sc-ev-suspect">Sampled: ${escHtml(quick.finding)}</span>`;
+      }
+      return `<span class="sc-ev-badge">Metadata only</span>`;
+    }
+
+    _analysisPanelInnerHtml() {
+      const files = this.scene?.files || [];
+      const filesById = Object.fromEntries(files.map((f) => [String(f.id), f]));
+      const repFiles = this.analysis?.files || {};
+      const rec = this.analysis?.recommendation || null;
+      const summary = formatRecommendationSummary(rec, filesById);
+      const pairAlign = this._getActivePairOffset();
+      const pairRep = this._getActivePairReport();
+      const noFfmpeg = !this.binaries?.ffmpeg || !this.binaries?.ffprobe;
+
+      const recToneClass =
+        summary.tone === "prefer"
+          ? "sc-rec-prefer"
+          : summary.tone === "damaged"
+            ? "sc-rec-damaged"
+            : summary.tone === "warn"
+              ? "sc-rec-warn"
+              : "";
+
+      const evidenceBtns = (rec?.evidence_links || [])
+        .map((ev, idx) => {
+          const label =
+            ev.code === "compare_last_playable"
+              ? `Compare last playable (${fmtTime(ev.timestamp_sec)})`
+              : ev.code === "inspect_repeated_frames"
+                ? `Inspect repeated frames (${fmtTime(ev.timestamp_sec)})`
+                : `Jump to ${fmtTime(ev.timestamp_sec)}`;
+          return `<button class="sc-btn sc-btn-sm" data-ev-seek="${ev.timestamp_sec}" data-ev-idx="${idx}">${escHtml(label)}</button>`;
+        })
+        .join("");
+
+      const applySyncBtn =
+        pairAlign && pairAlign.align?.confidence !== "none"
+          ? `<button class="sc-btn sc-btn-sm sc-btn-primary" id="sc-apply-sync" title="Apply measured offset (${fmtOffset(pairAlign.offset)}, confidence: ${pairAlign.align.confidence})">Apply Sync (${fmtOffset(pairAlign.offset)} · ${escHtml(pairAlign.align.confidence)})</button>`
+          : "";
+
+      const displayFiles = this.tableSorted
+        ? files.slice().sort((a, b) => ((b.width || 0) * (b.height || 0)) - ((a.width || 0) * (a.height || 0)))
+        : files;
+
+      const rowsHtml = displayFiles
+        .map((f, idx) => {
+          const fid = String(f.id);
+          const isPrimary = String(files[0].id) === fid;
+          const isA = fid === String(this.leftId);
+          const isB = fid === String(this.rightId);
+          const frep = repFiles[fid] || null;
+          const integrity = frep?.full || frep?.quick;
+          const motion = frep?.motion;
+          const aInfo = this.audioInfo[fid] || {};
+          const isDamaged = integrity?.finding === "damaged";
+
+          let covText = `${fmtTime(f.duration)} (meta)`;
+          if (integrity && integrity.state === "done") {
+            const covTag = integrity.coverage === "continuous" ? "Full" : "Sampled";
+            if (integrity.video_last_pts !== null && integrity.video_last_pts !== undefined) {
+              covText = `${covTag} to ${fmtTime(integrity.video_last_pts)} / ${fmtTime(integrity.expected_video_duration || f.duration)}`;
+            }
+          }
+
+          let motionText = f.frame_rate ? `${f.frame_rate.toFixed(1)} fps (adv)` : "—";
+          if (motion && motion.state === "done") {
+            const parts = [];
+            if (motion.observed_fps) parts.push(`${motion.observed_fps.toFixed(1)} fps obs`);
+            if (motion.is_vfr) parts.push("VFR");
+            if (motion.near_repeat_ratio !== null && motion.near_repeat_ratio !== undefined) {
+              parts.push(`${Math.round(motion.near_repeat_ratio * 100)}% repeats`);
+            }
+            motionText = parts.join(" · ") || motionText;
+          }
+
+          const picText = `${f.width || "?"}×${f.height || "?"} · ${(f.video_codec || "?").toUpperCase()} · ${fmtBitrate(f.bit_rate)}`;
+          const audText = `${(f.audio_codec || "?").toUpperCase()}${aInfo.bit_rate ? " · " + fmtBitrate(aInfo.bit_rate) : ""}${aInfo.channels ? ` (${aInfo.channels}ch)` : ""}`;
+
+          return `
+            <tr class="${isDamaged ? "sc-row-damaged" : isA || isB ? "sc-row-active" : ""}">
+              <td>
+                <button class="sc-btn sc-btn-sm ${isA ? "sc-btn-primary" : ""}" data-assign="left" data-fid="${escHtml(fid)}">A</button>
+                <button class="sc-btn sc-btn-sm ${isB ? "sc-btn-primary" : ""}" data-assign="right" data-fid="${escHtml(fid)}">B</button>
+              </td>
+              <td title="${escHtml(f.path)}">
+                ${isPrimary ? `<span class="sc-badge sc-badge-primary">Primary</span> ` : ""}
+                <strong>${escHtml(f.basename)}</strong>
+              </td>
+              <td>${escHtml(covText)}</td>
+              <td>${escHtml(motionText)}</td>
+              <td>${escHtml(picText)}</td>
+              <td>${escHtml(audText)}</td>
+              <td>${fmtBytes(f.size)}</td>
+              <td>${this._evidenceBadgeHtml(frep)}</td>
+            </tr>
+          `;
+        })
+        .join("");
+
+      const detailsHtml = this.showDetails
+        ? `<div class="sc-summary-details">
+            <div><strong>Pair (${escHtml(this.leftId)} vs ${escHtml(this.rightId)}):</strong>
+              ${pairAlign ? `Offset ${fmtOffset(pairAlign.offset)}, confidence: ${escHtml(pairAlign.align.confidence)}, matched ${pairAlign.align.matched_windows}/${pairAlign.align.total_windows} windows${pairAlign.align.drift_or_cut_detected ? " · POSSIBLE CUT/DRIFT" : ""}` : "Not aligned yet"}
+              ${pairRep?.motion_pair?.applicable ? ` · Intermediate frames: ${escHtml(pairRep.motion_pair.classification)}` : ""}
+              ${pairRep?.audio?.state === "done" ? ` · Audio tracks: ${pairRep.audio.track_count_a} vs ${pairRep.audio.track_count_b}, loudness delta: ${pairRep.audio.loudness_match_db_b ?? "—"} dB` : ""}
+            </div>
+            ${rec?.untested_pairs?.length ? `<div><strong>Untested pairs:</strong> ${rec.untested_pairs.map((p) => `#${p[0]} vs #${p[1]}`).join(", ")}</div>` : ""}
+          </div>`
+        : "";
+
+      return `
+        <div class="sc-analysis-toolbar">
+          <div class="sc-analysis-actions">
+            <button class="sc-btn sc-btn-sm" id="sc-run-quick" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Decode start/middle/end windows on all files">Quick Check</button>
+            <button class="sc-btn sc-btn-sm" id="sc-run-full" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Decode entire files to EOF (1 file at a time)">Verify Full</button>
+            <button class="sc-btn sc-btn-sm" id="sc-run-motion" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Sample motion, VFR, and align A/B">Motion &amp; Sync</button>
+            <button class="sc-btn sc-btn-sm" id="sc-run-audio" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Compare audio tracks, loudness, and bandwidth">Audio Check</button>
+            <button class="sc-btn sc-btn-sm" id="sc-run-picture" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Inspect aligned frame at current time">Inspect Frame</button>
+            <button class="sc-btn sc-btn-sm" id="sc-swap-ab" title="Swap A and B panes (negates offset)">⇄ Swap A/B</button>
+            <button class="sc-btn sc-btn-sm" id="sc-sort-table" title="Sort table by resolution">${this.tableSorted ? "Order: Res" : "Sort by Res"}</button>
+            <button class="sc-btn sc-btn-sm" id="sc-toggle-details">${this.showDetails ? "Hide Details" : "Details"}</button>
+            <button class="sc-btn sc-btn-sm" id="sc-run-refresh" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Re-run Quick Check bypassing cache">↻ Refresh</button>
+            ${applySyncBtn}
+          </div>
+          <div class="sc-analysis-status">
+            ${noFfmpeg ? `<span style="color:#ffd8a8;">FFmpeg unavailable — manual playback only</span>` : ""}
+            ${this.analysisStatus ? `<span>${escHtml(this.analysisStatus)}</span>` : ""}
+            ${this.analysisBusy ? `<button class="sc-btn sc-btn-sm sc-btn-danger" id="sc-cancel-analysis">Cancel</button>` : ""}
+          </div>
+        </div>
+        <div class="sc-rec-banner ${recToneClass}">
+          <div class="sc-rec-text">
+            <strong>${escHtml(summary.headline)}</strong>
+            <span>${escHtml(summary.detail)}</span>
+          </div>
+          <div class="sc-rec-links">${evidenceBtns}</div>
+        </div>
+        <table class="sc-summary-table">
+          <thead>
+            <tr>
+              <th>Pair</th>
+              <th>File</th>
+              <th>Coverage</th>
+              <th>Motion</th>
+              <th>Picture</th>
+              <th>Audio</th>
+              <th>Size</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+        ${detailsHtml}
+      `;
+    }
+
+    _updateAnalysisPanelInPlace() {
+      const panel = this.el.querySelector("#sc-analysis-panel");
+      if (!panel) return;
+      panel.innerHTML = this._analysisPanelInnerHtml();
+      this._bindAnalysisPanelEvents();
+      this._updateLoudnessButton();
+    }
+
+    _bindAnalysisPanelEvents() {
+      this.el.querySelector("#sc-run-quick")?.addEventListener("click", () => this._runAnalysisBatch("quick", false));
+      this.el.querySelector("#sc-run-refresh")?.addEventListener("click", () => this._runAnalysisBatch("quick", true));
+      this.el.querySelector("#sc-run-full")?.addEventListener("click", () => this._runFullVerification());
+      this.el.querySelector("#sc-run-motion")?.addEventListener("click", () => this._runPairAnalysis("align"));
+      this.el.querySelector("#sc-run-audio")?.addEventListener("click", () => this._runPairAnalysis("audio"));
+      this.el.querySelector("#sc-run-picture")?.addEventListener("click", () => this._runPictureInspect());
+      this.el.querySelector("#sc-cancel-analysis")?.addEventListener("click", () => {
+        this.analysisCancelled = true;
+        this.analysisStatus = "Cancelling after current step…";
+        this._updateAnalysisPanelInPlace();
+      });
+      this.el.querySelector("#sc-swap-ab")?.addEventListener("click", () => {
+        const tmp = this.leftId;
+        this.leftId = this.rightId;
+        this.rightId = tmp;
+        this.offsetB = computeOffsetOnSwap(this.offsetB);
+        this._render();
+      });
+      this.el.querySelector("#sc-sort-table")?.addEventListener("click", () => {
+        this.tableSorted = !this.tableSorted;
+        this._updateAnalysisPanelInPlace();
+      });
+      this.el.querySelector("#sc-toggle-details")?.addEventListener("click", () => {
+        this.showDetails = !this.showDetails;
+        this._updateAnalysisPanelInPlace();
+      });
+      this.el.querySelector("#sc-apply-sync")?.addEventListener("click", () => {
+        const pairAlign = this._getActivePairOffset();
+        if (!pairAlign) return;
+        this.offsetB = Math.round(pairAlign.offset * 1000) / 1000;
+        const disp = this.el.querySelector("#sc-offset-display");
+        if (disp) disp.textContent = fmtOffset(this.offsetB);
+        const { vA } = this._getVideos();
+        if (vA) this._seekBoth(vA.currentTime, true);
+        showToast(`Applied sync offset ${fmtOffset(this.offsetB)}`);
+      });
+
+      this.el.querySelectorAll("[data-assign]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const side = btn.dataset.assign;
+          const fid = btn.dataset.fid;
+          if (side === "left" && fid !== this.leftId) {
+            this.leftId = fid;
+            this.offsetB = 0; // clear offset when changing pairs
+            this._render();
+          } else if (side === "right" && fid !== this.rightId) {
+            this.rightId = fid;
+            this.offsetB = 0;
+            this._render();
+          }
+        });
+      });
+
+      this.el.querySelectorAll("[data-ev-seek]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const t = parseFloat(btn.dataset.evSeek);
+          if (Number.isFinite(t)) this._seekBoth(t, true);
+        });
+      });
+    }
+
+    async _runAnalysisBatch(check, refresh) {
+      if (this.analysisBusy || !this.sceneId) return;
+      const token = this._loadToken;
+      this.analysisBusy = true;
+      this.analysisCancelled = false;
+      this.analysisStatus = `Running ${check} check…`;
+      this._updateAnalysisPanelInPlace();
+
+      try {
+        const rep = await runOp({
+          mode: "analyze",
+          scene_id: this.sceneId,
+          check,
+          refresh,
+        });
+        if (this.destroyed || token !== this._loadToken) return;
+        this.analysis = rep;
+        this.analysisStatus = "";
+      } catch (err) {
+        if (!this.destroyed && token === this._loadToken) {
+          showToast(`Analysis failed: ${err.message}`, true);
+          this.analysisStatus = "";
+        }
+      } finally {
+        if (!this.destroyed && token === this._loadToken) {
+          this.analysisBusy = false;
+          this._updateAnalysisPanelInPlace();
+        }
+      }
+    }
+
+    async _runFullVerification() {
+      if (this.analysisBusy || !this.sceneId) return;
+      const token = this._loadToken;
+      const files = this.scene?.files || [];
+      this.analysisBusy = true;
+      this.analysisCancelled = false;
+
+      try {
+        for (let i = 0; i < files.length; i++) {
+          if (this.destroyed || token !== this._loadToken || this.analysisCancelled) break;
+          const f = files[i];
+          this.analysisStatus = `Full verify ${i + 1}/${files.length}: ${f.basename}…`;
+          this._updateAnalysisPanelInPlace();
+
+          const rep = await runOp({
+            mode: "analyze",
+            scene_id: this.sceneId,
+            file_ids: [String(f.id)],
+            check: "full",
+            refresh: false,
+          });
+          if (this.destroyed || token !== this._loadToken) return;
+          this.analysis = rep;
+        }
+        this.analysisStatus = this.analysisCancelled ? "Verification cancelled." : "";
+      } catch (err) {
+        if (!this.destroyed && token === this._loadToken) {
+          showToast(`Full verification failed: ${err.message}`, true);
+          this.analysisStatus = "";
+        }
+      } finally {
+        if (!this.destroyed && token === this._loadToken) {
+          this.analysisBusy = false;
+          this._updateAnalysisPanelInPlace();
+        }
+      }
+    }
+
+    async _runPairAnalysis(check) {
+      if (this.analysisBusy || !this.sceneId || !this.leftId || !this.rightId) return;
+      const token = this._loadToken;
+      this.analysisBusy = true;
+      this.analysisCancelled = false;
+      this.analysisStatus = check === "align" ? "Sampling motion & aligning A/B…" : "Comparing audio tracks…";
+      this._updateAnalysisPanelInPlace();
+
+      try {
+        const rep = await runOp({
+          mode: "analyze",
+          scene_id: this.sceneId,
+          file_ids: [String(this.leftId), String(this.rightId)],
+          check,
+          offset_sec: this.offsetB,
+        });
+        if (this.destroyed || token !== this._loadToken) return;
+        this.analysis = rep;
+        this.analysisStatus = "";
+      } catch (err) {
+        if (!this.destroyed && token === this._loadToken) {
+          showToast(`${check} check failed: ${err.message}`, true);
+          this.analysisStatus = "";
+        }
+      } finally {
+        if (!this.destroyed && token === this._loadToken) {
+          this.analysisBusy = false;
+          this._updateAnalysisPanelInPlace();
+        }
+      }
+    }
+
+    async _runPictureInspect() {
+      if (this.analysisBusy || !this.sceneId || !this.leftId || !this.rightId) return;
+      const token = this._loadToken;
+      const { vA, vB } = this._getVideos();
+      const timeA = vA ? vA.currentTime : 0;
+      const timeB = vB ? vB.currentTime : Math.max(0, timeA + this.offsetB);
+
+      this.analysisBusy = true;
+      this.analysisStatus = `Decoding aligned frames at ${fmtTime(timeA)}…`;
+      this._updateAnalysisPanelInPlace();
+
+      try {
+        const rep = await runOp({
+          mode: "analyze",
+          scene_id: this.sceneId,
+          file_ids: [String(this.leftId), String(this.rightId)],
+          check: "picture",
+          time_a: timeA,
+          time_b: timeB,
+        });
+        if (this.destroyed || token !== this._loadToken) return;
+        this.analysisStatus = "";
+        if (rep.picture && rep.picture.state === "done") {
+          this._openPictureInspector(rep.picture);
+        } else {
+          showToast("Could not decode aligned frames.", true);
+        }
+      } catch (err) {
+        if (!this.destroyed && token === this._loadToken) {
+          showToast(`Frame inspection failed: ${err.message}`, true);
+          this.analysisStatus = "";
+        }
+      } finally {
+        if (!this.destroyed && token === this._loadToken) {
+          this.analysisBusy = false;
+          this._updateAnalysisPanelInPlace();
+        }
+      }
+    }
+
+    _openPictureInspector(pic) {
+      const existing = document.querySelector(".sc-inspect-overlay");
+      if (existing) existing.remove();
+
+      const overlay = document.createElement("div");
+      overlay.className = "sc-inspect-overlay";
+      let mode = "side"; // 'side' | 'a' | 'b'
+      let zoom = 1;
+
+      const render = () => {
+        const warns = (pic.warnings || []).length ? ` · Warnings: ${pic.warnings.join(", ")}` : "";
+        overlay.innerHTML = `
+          <div class="sc-header" style="border-radius:6px;">
+            <div class="sc-header-left">
+              <strong>Aligned Frame Inspection (A: ${fmtTime(pic.time_a)} · B: ${fmtTime(pic.time_b)})</strong>
+              <span class="sc-spec-pill">Luma RMS diff: ${pic.luma_rms_diff}</span>
+              <span class="sc-spec-pill">A edge: ${pic.metrics_a?.edge_energy} · block: ${pic.metrics_a?.blockiness_ratio}</span>
+              <span class="sc-spec-pill">B edge: ${pic.metrics_b?.edge_energy} · block: ${pic.metrics_b?.blockiness_ratio}</span>
+              <span style="font-size:11px;color:#ffd8a8;">${escHtml(warns)}</span>
+            </div>
+            <div class="sc-header-right">
+              <button class="sc-btn ${mode === "side" ? "sc-btn-primary" : ""}" data-imode="side">Side-by-Side</button>
+              <button class="sc-btn ${mode === "a" ? "sc-btn-primary" : ""}" data-imode="a">Only A</button>
+              <button class="sc-btn ${mode === "b" ? "sc-btn-primary" : ""}" data-imode="b">Only B</button>
+              <button class="sc-btn" id="sc-inspect-zoom">Zoom: ${zoom}x</button>
+              <button class="sc-btn sc-btn-danger" id="sc-inspect-close">✕ Close</button>
+            </div>
+          </div>
+          <div style="font-size:11px;color:#adb5bd;padding:0 4px;">${escHtml(pic.caveat || "")}</div>
+          <div class="sc-inspect-stage">
+            ${
+              mode !== "b" && pic.still_a
+                ? `<img class="sc-inspect-img" src="${pic.still_a}" style="transform:scale(${zoom});${mode === "side" ? "max-width:49%;" : ""}" alt="Frame A" />`
+                : ""
+            }
+            ${
+              mode !== "a" && pic.still_b
+                ? `<img class="sc-inspect-img" src="${pic.still_b}" style="transform:scale(${zoom});${mode === "side" ? "max-width:49%;" : ""}" alt="Frame B" />`
+                : ""
+            }
+          </div>
+        `;
+        overlay.querySelectorAll("[data-imode]").forEach((b) => {
+          b.addEventListener("click", () => {
+            mode = b.dataset.imode;
+            render();
+          });
+        });
+        overlay.querySelector("#sc-inspect-zoom")?.addEventListener("click", () => {
+          zoom = zoom === 1 ? 2 : zoom === 2 ? 4 : 1;
+          render();
+        });
+        overlay.querySelector("#sc-inspect-close")?.addEventListener("click", () => overlay.remove());
+      };
+
+      render();
+      document.body.appendChild(overlay);
     }
 
     _renderLoading(text) {
@@ -443,7 +1139,7 @@
           <div style="font-size:16px;font-weight:600;">${escHtml(text)}</div>
           <div style="color:#adb5bd;font-size:13px;">${this.queue.length} multi-file scene${
             this.queue.length === 1 ? "" : "s"
-          } remaining.</div>
+          } remaining in this tab.</div>
           <div style="display:flex;gap:10px;">
             ${
               nextScene
@@ -459,22 +1155,10 @@
       });
     }
 
-    _paneHtml(side, file, otherFile, allFiles) {
-      const isPrimary = String(file.id) === String(allFiles[0]?.id);
-      const pixels = (file.width || 0) * (file.height || 0);
-      const otherPixels = (otherFile?.width || 0) * (otherFile?.height || 0);
-
-      const betterRes = pixels > otherPixels;
-      const betterBr =
-        (file.bit_rate || 0) > (otherFile?.bit_rate || 0) &&
-        fmtBitrate(file.bit_rate) !== fmtBitrate(otherFile?.bit_rate);
-      const betterFps =
-        Math.round((file.frame_rate || 0) * 10) > Math.round((otherFile?.frame_rate || 0) * 10);
-      const aInfo = this.audioInfo[String(file.id)] || {};
-      const otherAInfo = otherFile ? this.audioInfo[String(otherFile.id)] || {} : {};
-      const betterAudioBr =
-        (aInfo.bit_rate || 0) > (otherAInfo.bit_rate || 0) &&
-        fmtBitrate(aInfo.bit_rate) !== fmtBitrate(otherAInfo.bit_rate);
+    _paneHtml(side, file, allFiles) {
+      const fid = String(file.id);
+      const isPrimary = String(allFiles[0]?.id) === fid;
+      const aInfo = this.audioInfo[fid] || {};
       const audioLabel = aInfo.bit_rate
         ? `🔊 ${fmtBitrate(aInfo.bit_rate)}${aInfo.channels ? ` (${aInfo.channels}ch)` : ""}`
         : aInfo.channels
@@ -488,14 +1172,15 @@
                 .map(
                   (f, i) =>
                     `<option value="${escHtml(f.id)}" ${
-                      String(f.id) === String(file.id) ? "selected" : ""
+                      String(f.id) === fid ? "selected" : ""
                     }>${i === 0 ? "[Primary] " : ""}${escHtml(f.basename)} (${f.width}x${f.height})</option>`
                 )
                 .join("")}
             </select>`
           : `<span class="sc-filename" title="${escHtml(file.basename)}">${escHtml(file.basename)}</span>`;
 
-      const streamUrl = this.streams[String(file.id)] || "";
+      const streamUrl = this.streams[fid] || "";
+      const isMissing = this.missingIds.includes(fid);
 
       return `
         <div class="sc-pane" data-side="${side}">
@@ -510,28 +1195,28 @@
               <div class="sc-pane-actions">
                 ${
                   !isPrimary
-                    ? `<button class="sc-btn" data-action="make-primary" data-side="${side}" title="Set as primary file">Make Primary</button>`
+                    ? `<button class="sc-btn sc-btn-sm" data-action="make-primary" data-side="${side}" title="Set as primary file">Make Primary</button>`
                     : ""
                 }
-                <button class="sc-btn sc-btn-danger" data-action="ask-delete" data-side="${side}">Delete This File</button>
+                <button class="sc-btn sc-btn-sm sc-btn-danger" data-action="ask-delete" data-side="${side}">Delete This File</button>
               </div>
             </div>
             <div class="sc-filepath" title="${escHtml(file.path)}">${escHtml(file.path)}</div>
             <div class="sc-specs">
-              <span class="sc-spec-pill ${betterRes ? "sc-spec-better" : ""}">${file.width || "?"}×${file.height || "?"}</span>
+              <span class="sc-spec-pill">${file.width || "?"}×${file.height || "?"}</span>
               <span class="sc-spec-pill">${escHtml((file.video_codec || "?").toUpperCase())} / ${escHtml((file.audio_codec || "?").toUpperCase())}</span>
-              <span class="sc-spec-pill ${betterBr ? "sc-spec-better" : ""}">${fmtBitrate(file.bit_rate)}</span>
-              ${audioLabel ? `<span class="sc-spec-pill ${betterAudioBr ? "sc-spec-better" : ""}" title="Audio bitrate">${escHtml(audioLabel)}</span>` : ""}
+              <span class="sc-spec-pill">${fmtBitrate(file.bit_rate)}</span>
+              ${audioLabel ? `<span class="sc-spec-pill" title="Audio bitrate">${escHtml(audioLabel)}</span>` : ""}
               <span class="sc-spec-pill">${fmtBytes(file.size)}</span>
               <span class="sc-spec-pill">${fmtTime(file.duration)}</span>
-              <span class="sc-spec-pill ${betterFps ? "sc-spec-better" : ""}">${file.frame_rate ? file.frame_rate.toFixed(1) + " fps" : "—"}</span>
+              <span class="sc-spec-pill">${file.frame_rate ? file.frame_rate.toFixed(1) + " fps" : "—"}</span>
             </div>
           </div>
           <div class="sc-video-wrap">
             ${
-              streamUrl
+              streamUrl && !isMissing
                 ? `<video id="sc-video-${side}" class="sc-video" src="${escHtml(streamUrl)}" controls playsinline preload="auto"></video>`
-                : `<div class="sc-center-msg">File missing on disk</div>`
+                : `<div class="sc-center-msg">File unavailable on storage</div>`
             }
             <div class="sc-video-status" id="sc-status-${side}">Loading…</div>
           </div>
@@ -547,9 +1232,12 @@
 
       this.el.innerHTML = `
         ${this._headerHtml()}
+        <div class="sc-analysis-panel" id="sc-analysis-panel">
+          ${this._analysisPanelInnerHtml()}
+        </div>
         <div class="sc-body">
-          ${this._paneHtml("left", leftFile, rightFile, files)}
-          ${this._paneHtml("right", rightFile, leftFile, files)}
+          ${this._paneHtml("left", leftFile, files)}
+          ${this._paneHtml("right", rightFile, files)}
         </div>
         <div class="sc-controls">
           <div class="sc-scrubber-row">
@@ -563,6 +1251,8 @@
               <button class="sc-btn" id="sc-frame-back" title="Previous frame (,)">◀ 1f</button>
               <button class="sc-btn" id="sc-frame-fwd" title="Next frame (.)">1f ▶</button>
               <button class="sc-btn" id="sc-jump-fwd" title="Forward 10s">+10s</button>
+              <button class="sc-btn ${this.loopActive ? "sc-btn-active" : ""}" id="sc-loop-toggle" title="Loop 2-second motion clip around current position">🔁 2s Loop</button>
+              <button class="sc-btn" id="sc-zoom-toggle" title="Linked video zoom">🔍 ${this.zoomLevel}x</button>
               <select class="sc-select" id="sc-rate-select" title="Playback speed">
                 ${[0.25, 0.5, 1, 1.5, 2]
                   .map(
@@ -581,6 +1271,7 @@
               <button class="sc-btn ${this.audioMode === "left" ? "sc-btn-primary" : ""}" data-audio="left">Left (A)</button>
               <button class="sc-btn ${this.audioMode === "right" ? "sc-btn-primary" : ""}" data-audio="right">Right (B)</button>
               <button class="sc-btn ${this.audioMode === "mute" ? "sc-btn-primary" : ""}" data-audio="mute">Mute</button>
+              <button class="sc-btn ${this.loudnessMatch ? "sc-btn-active" : ""}" id="sc-loudness-btn" disabled title="Run Audio Check first to enable temporary loudness matching">⚖ Loudness</button>
               <span class="sc-volume-wrap" title="Synced volume for both videos">
                 <span class="sc-control-label">🔊</span>
                 <input type="range" class="sc-volume-slider" id="sc-volume" min="0" max="1" step="0.02" value="${this.volume}" />
@@ -592,7 +1283,7 @@
               <span class="sc-control-label">B Offset:</span>
               <button class="sc-btn" data-offset="-1">-1s</button>
               <button class="sc-btn" data-offset="-0.1">-0.1s</button>
-              <span class="sc-time" id="sc-offset-display" style="min-width:56px;">${this.offsetB >= 0 ? "+" : ""}${this.offsetB.toFixed(1)}s</span>
+              <span class="sc-time" id="sc-offset-display" style="min-width:64px;">${fmtOffset(this.offsetB)}</span>
               <button class="sc-btn" data-offset="0.1">+0.1s</button>
               <button class="sc-btn" data-offset="1">+1s</button>
               <button class="sc-btn" data-offset="reset">Reset</button>
@@ -602,10 +1293,13 @@
       `;
 
       this._bindHeaderEvents();
+      this._bindAnalysisPanelEvents();
       this._bindPaneEvents();
       this._bindVideoSync();
       this._bindControlEvents();
       this._applyAudioMode();
+      this._applyZoom();
+      this._updateLoudnessButton();
       if (this._startAutoplay) this._startAutoplay();
     }
 
@@ -617,6 +1311,7 @@
           this.loadScene(this.reviewScenes[0].id, false);
         } else {
           this._stopDriftTimer();
+          this._stopLoopTimer();
           this._releaseVideos();
           this.sceneId = null;
           this.scene = null;
@@ -632,6 +1327,7 @@
           this.loadScene(this.acceptedScenes[0].id, false);
         } else {
           this._stopDriftTimer();
+          this._stopLoopTimer();
           this._releaseVideos();
           this.sceneId = null;
           this.scene = null;
@@ -670,7 +1366,10 @@
         delete this.acceptedMap[id];
         showToast(`Moved Scene #${id} back to To Review`);
       } else {
-        this.acceptedMap[id] = { acceptedAt: Date.now() };
+        this.acceptedMap[id] = {
+          acceptedAt: Date.now(),
+          fileFingerprint: computeSceneFilesFingerprint(this.scene?.files || []),
+        };
         showToast(`Marked Scene #${id} as accepted duplicate`);
       }
       saveAcceptedMap(this.acceptedMap);
@@ -678,6 +1377,7 @@
       const updatedQueue = this.queue;
       if (!updatedQueue.length) {
         this._stopDriftTimer();
+        this._stopLoopTimer();
         this._releaseVideos();
         this.sceneId = null;
         this.scene = null;
@@ -704,6 +1404,7 @@
           const side = e.target.dataset.side;
           if (side === "left") this.leftId = e.target.value;
           else this.rightId = e.target.value;
+          this.offsetB = 0; // clear offset when changing pairs
           this._render();
         });
       });
@@ -725,19 +1426,56 @@
       if (!this.confirmDeleteSide) return;
 
       const side = this.confirmDeleteSide;
-      const file = this._getFile(side === "left" ? this.leftId : this.rightId);
+      const files = this.scene?.files || [];
+      const targetId = side === "left" ? this.leftId : this.rightId;
+      const file = this._getFile(targetId);
       const pane = this.el.querySelector(`.sc-pane[data-side="${side}"]`);
       const header = pane?.querySelector(".sc-pane-header");
       if (!file || !header) return;
 
+      const isPrimary = String(files[0]?.id) === String(targetId);
+      const survivors = files.filter((f) => String(f.id) !== String(targetId));
+      const repFiles = this.analysis?.files || {};
+      const defaultSucc = chooseDefaultSuccessor(files, targetId, repFiles);
+
+      // Surface warnings about unverified or damaged survivors
+      const warnMsgs = [];
+      survivors.forEach((s) => {
+        const frep = repFiles[String(s.id)];
+        const integrity = frep?.full || frep?.quick;
+        if (!integrity) warnMsgs.push(`Survivor "${s.basename}" has not been verified.`);
+        else if (integrity.finding === "damaged") warnMsgs.push(`WARNING: Survivor "${s.basename}" is DAMAGED!`);
+        else if (integrity.finding === "suspect") warnMsgs.push(`WARNING: Survivor "${s.basename}" is suspect.`);
+      });
+
+      const successorHtml = isPrimary
+        ? `<label style="display:inline-flex;align-items:center;gap:6px;">
+            <span>Promote to Primary:</span>
+            <select class="sc-select" id="sc-successor-select">
+              ${survivors
+                .map(
+                  (s) =>
+                    `<option value="${escHtml(s.id)}" ${
+                      defaultSucc && String(s.id) === String(defaultSucc.id) ? "selected" : ""
+                    }>${escHtml(s.basename)} (${s.width}x${s.height})</option>`
+                )
+                .join("")}
+            </select>
+          </label>`
+        : "";
+
       const bar = document.createElement("div");
       bar.className = "sc-confirm-bar";
       bar.innerHTML = `
-        <span>Permanently delete <strong>${escHtml(file.basename)}</strong> (${fmtBytes(file.size)}) from disk?</span>
-        <div style="display:flex;gap:6px;flex-shrink:0;">
-          <button class="sc-btn sc-btn-danger" data-action="confirm-delete" data-side="${side}">Yes, Delete</button>
-          <button class="sc-btn" data-action="cancel-delete">Cancel</button>
+        <div class="sc-confirm-row">
+          <span>Permanently delete <strong>${escHtml(file.basename)}</strong> (${fmtBytes(file.size)}) from disk?</span>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button class="sc-btn sc-btn-danger" data-action="confirm-delete" data-side="${side}">Yes, Delete</button>
+            <button class="sc-btn" data-action="cancel-delete">Cancel</button>
+          </div>
         </div>
+        ${successorHtml ? `<div class="sc-confirm-row">${successorHtml}</div>` : ""}
+        ${warnMsgs.length ? `<div class="sc-confirm-warn">${escHtml(warnMsgs.join(" "))}</div>` : ""}
       `;
       header.insertAdjacentElement("afterend", bar);
 
@@ -746,7 +1484,9 @@
         this._renderConfirmBars();
       });
       bar.querySelector("[data-action='confirm-delete']").addEventListener("click", () => {
-        this._deleteFile(side);
+        const succSel = bar.querySelector("#sc-successor-select");
+        const successorId = succSel ? succSel.value : defaultSucc ? String(defaultSucc.id) : null;
+        this._deleteFile(side, successorId);
       });
     }
 
@@ -774,7 +1514,6 @@
         }
       };
 
-      // Per-video echo suppression so native controls on EITHER video never drop user input
       const echo = {
         A: { seekTarget: null, seekAt: 0, playAt: 0, pauseAt: 0, rate: null, rateAt: 0, vol: null, volAt: 0 },
         B: { seekTarget: null, seekAt: 0, playAt: 0, pauseAt: 0, rate: null, rateAt: 0, vol: null, volAt: 0 },
@@ -813,14 +1552,14 @@
         if (pendingSeek.A !== null) {
           const t = pendingSeek.A;
           pendingSeek.A = null;
-          programmaticSeek(vA, "A", t);
+          programmaticSeek(vA, "A", t, true);
         }
       });
       vB.addEventListener("loadedmetadata", () => {
         if (pendingSeek.B !== null) {
           const t = pendingSeek.B;
           pendingSeek.B = null;
-          programmaticSeek(vB, "B", t);
+          programmaticSeek(vB, "B", t, true);
         }
       });
 
@@ -847,7 +1586,7 @@
         if (srcKey === "A") updateMasterTime(srcVideo.currentTime);
         else updateMasterTime(Math.max(0, srcVideo.currentTime - this.offsetB));
         if (!this.syncLocked) return;
-        programmaticSeek(dstVideo, dstKey, srcVideo.currentTime + offset);
+        programmaticSeek(dstVideo, dstKey, srcVideo.currentTime + offset, false);
       };
 
       const syncPlay = (srcVideo, srcKey, dstVideo, dstKey, offset) => {
@@ -860,7 +1599,7 @@
         if (!this.syncLocked) return;
         const target = clampTime(dstVideo, srcVideo.currentTime + offset);
         if (dstVideo.readyState >= 1 && Math.abs(dstVideo.currentTime - target) > 0.25) {
-          programmaticSeek(dstVideo, dstKey, target);
+          programmaticSeek(dstVideo, dstKey, target, false);
         }
         if (dstVideo.paused) {
           echo[dstKey].playAt = performance.now();
@@ -898,24 +1637,6 @@
         }
       };
 
-      ["loadeddata", "canplay", "waiting", "playing", "error"].forEach((ev) => {
-        vA.addEventListener(ev, () => updateStatus(vA, statusA));
-        vB.addEventListener(ev, () => updateStatus(vB, statusB));
-      });
-
-      vA.addEventListener("seeking", () => syncSeek(vA, "A", vB, "B", this.offsetB, false));
-      vA.addEventListener("seeked", () => syncSeek(vA, "A", vB, "B", this.offsetB, true));
-      vB.addEventListener("seeking", () => syncSeek(vB, "B", vA, "A", -this.offsetB, false));
-      vB.addEventListener("seeked", () => syncSeek(vB, "B", vA, "A", -this.offsetB, true));
-
-      vA.addEventListener("play", () => syncPlay(vA, "A", vB, "B", this.offsetB));
-      vB.addEventListener("play", () => syncPlay(vB, "B", vA, "A", -this.offsetB));
-      vA.addEventListener("pause", () => syncPause(vA, "A", vB, "B"));
-      vB.addEventListener("pause", () => syncPause(vB, "B", vA, "A"));
-
-      vA.addEventListener("ratechange", () => syncRate(vA, "A", vB, "B"));
-      vB.addEventListener("ratechange", () => syncRate(vB, "B", vA, "A"));
-
       const updateVolumeUi = (vol) => {
         const slider = this.el.querySelector("#sc-volume");
         const pct = this.el.querySelector("#sc-volume-pct");
@@ -937,6 +1658,24 @@
           dstVideo.volume = srcVideo.volume;
         }
       };
+
+      ["loadeddata", "canplay", "waiting", "playing", "error"].forEach((ev) => {
+        vA.addEventListener(ev, () => updateStatus(vA, statusA));
+        vB.addEventListener(ev, () => updateStatus(vB, statusB));
+      });
+
+      vA.addEventListener("seeking", () => syncSeek(vA, "A", vB, "B", this.offsetB, false));
+      vA.addEventListener("seeked", () => syncSeek(vA, "A", vB, "B", this.offsetB, true));
+      vB.addEventListener("seeking", () => syncSeek(vB, "B", vA, "A", -this.offsetB, false));
+      vB.addEventListener("seeked", () => syncSeek(vB, "B", vA, "A", -this.offsetB, true));
+
+      vA.addEventListener("play", () => syncPlay(vA, "A", vB, "B", this.offsetB));
+      vB.addEventListener("play", () => syncPlay(vB, "B", vA, "A", -this.offsetB));
+      vA.addEventListener("pause", () => syncPause(vA, "A", vB, "B"));
+      vB.addEventListener("pause", () => syncPause(vB, "B", vA, "A"));
+
+      vA.addEventListener("ratechange", () => syncRate(vA, "A", vB, "B"));
+      vB.addEventListener("ratechange", () => syncRate(vB, "B", vA, "A"));
 
       vA.addEventListener("volumechange", () => syncVolume(vA, "A", vB, "B"));
       vB.addEventListener("volumechange", () => syncVolume(vB, "B", vA, "A"));
@@ -1007,9 +1746,7 @@
             }
           });
         }
-        if (pB && typeof pB.catch === "function") {
-          pB.catch(() => {});
-        }
+        if (pB && typeof pB.catch === "function") pB.catch(() => {});
       };
 
       vA.addEventListener("timeupdate", () => updateMasterTime(vA.currentTime));
@@ -1020,7 +1757,7 @@
         if (!vA.paused && !vB.paused && vA.readyState >= 2 && vB.readyState >= 2 && !vA.seeking && !vB.seeking) {
           const expectedB = clampTime(vB, vA.currentTime + this.offsetB);
           if (Math.abs(vB.currentTime - expectedB) > 0.35) {
-            programmaticSeek(vB, "B", expectedB);
+            programmaticSeek(vB, "B", expectedB, false);
           }
         }
       }, 1000);
@@ -1030,6 +1767,13 @@
       if (this._driftTimer) {
         clearInterval(this._driftTimer);
         this._driftTimer = null;
+      }
+    }
+
+    _stopLoopTimer() {
+      if (this._loopTimer) {
+        clearInterval(this._loopTimer);
+        this._loopTimer = null;
       }
     }
 
@@ -1050,20 +1794,68 @@
       });
     }
 
+    _applyZoom() {
+      const { vA, vB } = this._getVideos();
+      const t = this.zoomLevel > 1 ? `scale(${this.zoomLevel})` : "";
+      if (vA) vA.style.transform = t;
+      if (vB) vB.style.transform = t;
+      const btn = this.el.querySelector("#sc-zoom-toggle");
+      if (btn) btn.textContent = `🔍 ${this.zoomLevel}x`;
+    }
+
+    _updateLoudnessButton() {
+      const btn = this.el.querySelector("#sc-loudness-btn");
+      if (!btn) return;
+      const pairRep = this._getActivePairReport();
+      const db = pairRep?.audio?.loudness_match_db_b;
+      const available = db !== null && db !== undefined;
+      btn.disabled = !available;
+      btn.classList.toggle("sc-btn-active", this.loudnessMatch && available);
+      btn.title = available
+        ? `Temporary loudness match on B (${db >= 0 ? "+" : ""}${db} dB, non-destructive)`
+        : "Run Audio Check first to enable temporary loudness matching";
+    }
+
+    _applyLoudnessMatch() {
+      const pairRep = this._getActivePairReport();
+      const db = pairRep?.audio?.loudness_match_db_b;
+      if (!this.loudnessMatch || db === null || db === undefined) {
+        if (this._gainNodeB) this._gainNodeB.gain.value = 1.0;
+        return;
+      }
+      const { vB } = this._getVideos();
+      if (!vB) return;
+      try {
+        if (!this._audioCtx) {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return;
+          this._audioCtx = new Ctx();
+          const src = this._audioCtx.createMediaElementSource(vB);
+          this._gainNodeB = this._audioCtx.createGain();
+          src.connect(this._gainNodeB);
+          this._gainNodeB.connect(this._audioCtx.destination);
+        }
+        if (this._audioCtx.state === "suspended") this._audioCtx.resume().catch(() => {});
+        this._gainNodeB.gain.value = Math.pow(10, db / 20);
+      } catch {
+        // ignore Web Audio restrictions
+      }
+    }
+
     _bindControlEvents() {
       const scrubber = this.el.querySelector("#sc-scrubber");
       scrubber?.addEventListener("input", (e) => {
-        this._seekBoth(parseFloat(e.target.value));
+        this._seekBoth(parseFloat(e.target.value), false);
       });
 
       this.el.querySelector("#sc-play-btn")?.addEventListener("click", () => this._togglePlay());
       this.el.querySelector("#sc-jump-back")?.addEventListener("click", () => {
         const { vA } = this._getVideos();
-        if (vA) this._seekBoth(vA.currentTime - 10);
+        if (vA) this._seekBoth(vA.currentTime - 10, false);
       });
       this.el.querySelector("#sc-jump-fwd")?.addEventListener("click", () => {
         const { vA } = this._getVideos();
-        if (vA) this._seekBoth(vA.currentTime + 10);
+        if (vA) this._seekBoth(vA.currentTime + 10, false);
       });
 
       const stepFrame = (dir) => {
@@ -1077,6 +1869,33 @@
       };
       this.el.querySelector("#sc-frame-back")?.addEventListener("click", () => stepFrame(-1));
       this.el.querySelector("#sc-frame-fwd")?.addEventListener("click", () => stepFrame(1));
+
+      this.el.querySelector("#sc-loop-toggle")?.addEventListener("click", (e) => {
+        this.loopActive = !this.loopActive;
+        e.target.classList.toggle("sc-btn-active", this.loopActive);
+        this._stopLoopTimer();
+        if (this.loopActive) {
+          const { vA } = this._getVideos();
+          this.loopStart = vA ? vA.currentTime : 0;
+          this._loopTimer = setInterval(() => {
+            const { vA: curA } = this._getVideos();
+            if (curA && !curA.paused && curA.currentTime >= this.loopStart + 2.0) {
+              this._seekBoth(this.loopStart, true);
+            }
+          }, 120);
+        }
+      });
+
+      this.el.querySelector("#sc-zoom-toggle")?.addEventListener("click", () => {
+        this.zoomLevel = this.zoomLevel === 1 ? 2 : this.zoomLevel === 2 ? 4 : 1;
+        this._applyZoom();
+      });
+
+      this.el.querySelector("#sc-loudness-btn")?.addEventListener("click", () => {
+        this.loudnessMatch = !this.loudnessMatch;
+        this._updateLoudnessButton();
+        this._applyLoudnessMatch();
+      });
 
       this.el.querySelector("#sc-rate-select")?.addEventListener("change", (e) => {
         const rate = parseFloat(e.target.value);
@@ -1109,13 +1928,13 @@
         btn.addEventListener("click", () => {
           const val = btn.dataset.offset;
           if (val === "reset") this.offsetB = 0;
-          else this.offsetB = Math.round((this.offsetB + parseFloat(val)) * 10) / 10;
+          else this.offsetB = Math.round((this.offsetB + parseFloat(val)) * 1000) / 1000;
 
           const disp = this.el.querySelector("#sc-offset-display");
-          if (disp) disp.textContent = `${this.offsetB >= 0 ? "+" : ""}${this.offsetB.toFixed(1)}s`;
+          if (disp) disp.textContent = fmtOffset(this.offsetB);
 
           const { vA } = this._getVideos();
-          if (vA) this._seekBoth(vA.currentTime);
+          if (vA) this._seekBoth(vA.currentTime, true);
         });
       });
     }
@@ -1136,16 +1955,15 @@
       }
     }
 
-    async _deleteFile(side) {
+    async _deleteFile(side, successorId) {
       if (this.busy) return;
       this.busy = true;
 
       const files = this.scene?.files || [];
       const targetId = side === "left" ? this.leftId : this.rightId;
       const targetFile = this._getFile(targetId);
-      const otherFile = files.find((f) => String(f.id) !== String(targetId));
 
-      if (!targetFile || !otherFile) {
+      if (!targetFile) {
         this.busy = false;
         return;
       }
@@ -1157,24 +1975,22 @@
 
       try {
         this._releaseVideos();
-        await runOp({ mode: "cleanup", scene_id: this.sceneId }).catch(() => {});
+        const res = await executeSafeDelete({
+          sceneId: this.sceneId,
+          targetId,
+          successorId,
+          expectedFiles: files,
+          gqlFn: gql,
+          cleanupFn: (sid) => runOp({ mode: "cleanup", scene_id: sid }),
+          fetchSceneFn: fetchScene,
+        });
 
-        const isPrimary = String(files[0].id) === String(targetId);
-        if (isPrimary) {
-          await gql(
-            `mutation PromoteBeforeDelete($id: ID!, $primary: ID!) {
-              sceneUpdate(input: { id: $id, primary_file_id: $primary }) { id }
-            }`,
-            { id: this.sceneId, primary: String(otherFile.id) }
-          );
+        if (!res.ok) {
+          this.confirmDeleteSide = null;
+          showToast(res.error, true);
+          await this.loadScene(this.sceneId, true);
+          return;
         }
-
-        await gql(
-          `mutation DeleteComparedFile($ids: [ID!]!) {
-            deleteFiles(ids: $ids)
-          }`,
-          { ids: [String(targetId)] }
-        );
 
         this.confirmDeleteSide = null;
         showToast(`Deleted "${targetFile.basename}"`);
@@ -1225,11 +2041,11 @@
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         const { vA } = this._getVideos();
-        if (vA) this._seekBoth(vA.currentTime - 5);
+        if (vA) this._seekBoth(vA.currentTime - 5, false);
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
         const { vA } = this._getVideos();
-        if (vA) this._seekBoth(vA.currentTime + 5);
+        if (vA) this._seekBoth(vA.currentTime + 5, false);
       } else if (e.key === "," || e.key === ".") {
         e.preventDefault();
         const { vA, vB } = this._getVideos();
@@ -1260,10 +2076,13 @@
 
     destroy() {
       this.destroyed = true;
+      this.analysisCancelled = true;
       this._stopDriftTimer();
+      this._stopLoopTimer();
       document.removeEventListener("keydown", this._onKeyDown);
       window.removeEventListener("beforeunload", this._onBeforeUnload);
       this._releaseVideos();
+      document.querySelector(".sc-inspect-overlay")?.remove();
       if (this.sceneId) {
         runOp({ mode: "cleanup", scene_id: this.sceneId }).catch(() => {});
       }
@@ -1288,7 +2107,7 @@
   PluginApi.register.route(ROUTE_PATH, SceneComparePage);
 
   // ---------------------------------------------------------------------------
-  // 2. Settings -> Tools Entry (right alongside Scene Duplicate Checker)
+  // 2. Settings -> Tools Entry
   // ---------------------------------------------------------------------------
   try {
     PluginApi.patch.before("SettingsToolsSection", function (props) {
@@ -1324,7 +2143,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 3. Optional shortcut button on multi-file Scene pages (navigates cleanly)
+  // 3. Scene Page Shortcut Button
   // ---------------------------------------------------------------------------
   let lastCheckedSceneId = null;
 
