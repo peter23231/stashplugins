@@ -6,11 +6,15 @@ on:
     paths:
       - 'plugins/**'
       - 'themes/**'
+      - 'validator/**'
+      - '.github/workflows/validate.yml'
   pull_request:
     branches: [main]
     paths:
       - 'plugins/**'
       - 'themes/**'
+      - 'validator/**'
+      - '.github/workflows/validate.yml'
 
 jobs:
   validate:

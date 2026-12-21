@@ -24,6 +24,7 @@ const addFormats = safeRequire('ajv-formats');
 
 // https://www.peterbe.com/plog/nodejs-fs-walk-or-glob-or-fast-glob
 function walk(directory, ext, filepaths = []) {
+  if (!fs.existsSync(directory)) return filepaths;
   const files = fs.readdirSync(directory);
   for (const filename of files) {
     const filepath = path.join(directory, filename);
