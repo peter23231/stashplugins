@@ -240,7 +240,7 @@ def _load_cached_scene_report(scene_id, scene_files, cache, pair_keys=None):
         if not fp_a or not fp_b:
             continue
         p_entry = {}
-        for pname in ("align", "motion_pair", "audio"):
+        for pname in ("align", "motion_pair", "picture_samples", "audio"):
             val = cache.get(analyzer.pair_fingerprint_key(fp_a, fp_b, pname))
             if val is not None:
                 p_entry[pname] = val
@@ -300,11 +300,35 @@ def analyze_scene(server_conn, args, gql_fn=gql_query, cache=None):
                     lambda fi=fid, p=fpath, o=fp: fp_unchanged(fi, p, o),
                 )
             elif check == "full":
-                _get_cached_or_run(
-                    cache, ckey, refresh,
-                    lambda p=fpath, pr=probe: analyzer.verify_full(p, pr),
-                    lambda fi=fid, p=fpath, o=fp: fp_unchanged(fi, p, o),
-                )
+                job_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(args.get("job_id") or ""))[:64]
+                flag_path = os.path.join(cache.cache_dir, f"cancel_{job_id}.flag") if job_id else None
+                if flag_path and os.path.exists(flag_path):
+                    try:
+                        os.unlink(flag_path)
+                    except OSError:
+                        pass
+                cancel_fn = (lambda fp_p=flag_path: os.path.exists(fp_p)) if flag_path else None
+                try:
+                    full_res, _ = _get_cached_or_run(
+                        cache, ckey, refresh,
+                        lambda p=fpath, pr=probe, cc=cancel_fn: analyzer.verify_full(p, pr, cancel_check=cc),
+                        lambda fi=fid, p=fpath, o=fp: fp_unchanged(fi, p, o),
+                    )
+                finally:
+                    if flag_path and os.path.exists(flag_path):
+                        try:
+                            os.unlink(flag_path)
+                        except OSError:
+                            pass
+                if isinstance(full_res, dict) and full_res.get("state") == "cancelled":
+                    return {
+                        "version": analyzer.ANALYZER_VERSION,
+                        "scene_id": str(scene_id),
+                        "check": check,
+                        "cancelled": True,
+                        "files": {},
+                        "pairs": {},
+                    }
             elif check == "motion":
                 _get_cached_or_run(
                     cache, ckey, refresh,
@@ -349,6 +373,11 @@ def analyze_scene(server_conn, args, gql_fn=gql_query, cache=None):
             _get_cached_or_run(
                 cache, mp_key, refresh,
                 lambda: analyzer.analyze_motion_pair(path_a, path_b, m_a, m_b, align_res),
+            )
+            ps_key = analyzer.pair_fingerprint_key(fp_a, fp_b, "picture_samples")
+            _get_cached_or_run(
+                cache, ps_key, refresh,
+                lambda: analyzer.compare_picture_samples(path_a, path_b, probe_a, probe_b, align_res),
             )
 
         elif check == "audio":
@@ -414,6 +443,27 @@ def handle_request(payload, gql_fn=gql_query, cache=None, streams_dir=STREAMS_DI
     if mode == "cache_clear":
         removed = cache.clear()
         return {"cleared": removed}
+    if mode == "cancel":
+        job_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(args.get("job_id") or ""))[:64]
+        if not job_id:
+            raise ValueError("job_id is required for cancel")
+        os.makedirs(cache.cache_dir, exist_ok=True)
+        flag_path = os.path.join(cache.cache_dir, f"cancel_{job_id}.flag")
+        with open(flag_path, "w", encoding="utf-8") as f:
+            f.write(str(time.time()))
+        return {"cancelled_job_id": job_id}
+    if mode == "fingerprints":
+        scene_files, _ = resolve_scene_files(server_conn, args.get("scene_id"), gql_fn=gql_fn)
+        fps = {}
+        missing = []
+        for f in scene_files:
+            fid = str(f["id"])
+            fpath = f.get("path") or ""
+            if not fpath or not os.path.exists(fpath):
+                missing.append(fid)
+            else:
+                fps[fid] = analyzer.file_fingerprint(fid, fpath)
+        return {"scene_id": str(args.get("scene_id")), "fingerprints": fps, "missing": missing}
     if mode == "analyze":
         return analyze_scene(server_conn, args, gql_fn=gql_fn, cache=cache)
     if mode == "frame_still":

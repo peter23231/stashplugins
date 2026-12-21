@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import select
 import shutil
 import struct
 import subprocess
@@ -329,8 +330,11 @@ def probe_file(path, timeout=20):
     }
 
 
-def _decode_stream_pts(path, stream_spec, start_sec=None, duration_sec=None, timeout=120):
-    """Decode a single stream (v:0 or a:0) with passthrough timestamps, streaming stderr in O(1) RAM."""
+def _decode_stream_pts(path, stream_spec, start_sec=None, duration_sec=None, timeout=120, cancel_check=None):
+    """Decode a single stream (v:0 or a:0) with passthrough timestamps, streaming stderr in O(1) RAM.
+
+    If cancel_check is supplied, polls it at least every 200ms and terminates ffmpeg immediately if True.
+    """
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return {"ok": False, "reason": "missing_binary", "error": "ffmpeg binary not found"}
@@ -359,42 +363,59 @@ def _decode_stream_pts(path, stream_spec, start_sec=None, duration_sec=None, tim
     max_gap_at = None
     errors = []
     timed_out = False
+    cancelled = False
 
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         deadline = time.monotonic() + timeout
+        buf = b""
+        fd = proc.stderr.fileno()
         try:
-            for line in proc.stderr:
+            while True:
+                if cancel_check and cancel_check():
+                    cancelled = True
+                    proc.terminate()
+                    break
                 if time.monotonic() > deadline:
                     timed_out = True
                     proc.kill()
                     break
-                if "Parsed_showinfo" in line or "Parsed_ashowinfo" in line:
-                    m = PTS_TIME_RE.search(line)
-                    if m:
-                        pts = float(m.group(1))
-                        # When -ss is before -i, ffmpeg resets pts_time to ~0 unless copyts is used;
-                        # adjust by start_sec only when pts starts near 0 on a seeked window.
-                        if start_sec is not None and start_sec > 0 and first_pts is None and pts < start_sec * 0.5:
-                            pts_offset = start_sec
-                        elif start_sec is not None and start_sec > 0 and first_pts is not None:
-                            pts_offset = start_sec if first_pts >= start_sec - 1.0 and pts < start_sec * 0.5 else 0.0
-                        else:
-                            pts_offset = 0.0
-                        adj_pts = pts + pts_offset
-                        frame_count += 1
-                        if first_pts is None:
-                            first_pts = adj_pts
-                        if prev_pts is not None:
-                            gap = adj_pts - prev_pts
-                            if gap > max_gap:
-                                max_gap = gap
-                                max_gap_at = prev_pts
-                        prev_pts = adj_pts
-                        last_pts = adj_pts
-                elif DECODER_ERROR_RE.search(line) and not BENIGN_WARNING_RE.search(line):
-                    if len(errors) < MAX_ERROR_EXAMPLES:
-                        errors.append(line.strip()[:240])
+                ready, _, _ = select.select([fd], [], [], 0.2)
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace")
+                    if "Parsed_showinfo" in line or "Parsed_ashowinfo" in line:
+                        m = PTS_TIME_RE.search(line)
+                        if m:
+                            pts = float(m.group(1))
+                            if start_sec is not None and start_sec > 0 and first_pts is None and pts < start_sec * 0.5:
+                                pts_offset = start_sec
+                            elif start_sec is not None and start_sec > 0 and first_pts is not None:
+                                pts_offset = start_sec if first_pts >= start_sec - 1.0 and pts < start_sec * 0.5 else 0.0
+                            else:
+                                pts_offset = 0.0
+                            adj_pts = pts + pts_offset
+                            frame_count += 1
+                            if first_pts is None:
+                                first_pts = adj_pts
+                            if prev_pts is not None:
+                                gap = adj_pts - prev_pts
+                                if gap > max_gap:
+                                    max_gap = gap
+                                    max_gap_at = prev_pts
+                            prev_pts = adj_pts
+                            last_pts = adj_pts
+                    elif DECODER_ERROR_RE.search(line) and not BENIGN_WARNING_RE.search(line):
+                        if len(errors) < MAX_ERROR_EXAMPLES:
+                            errors.append(line.strip()[:240])
             proc.wait(timeout=5)
         finally:
             if proc.poll() is None:
@@ -404,6 +425,16 @@ def _decode_stream_pts(path, stream_spec, start_sec=None, duration_sec=None, tim
                 proc.stderr.close()
     except OSError as exc:
         return {"ok": False, "reason": "exec_error", "error": str(exc)}
+
+    if cancelled:
+        return {
+            "ok": False,
+            "reason": "cancelled",
+            "frame_count": frame_count,
+            "first_pts": first_pts,
+            "last_pts": last_pts,
+            "errors": errors,
+        }
 
     if timed_out:
         return {
@@ -632,7 +663,7 @@ def quick_check(path, probe_data=None, timeout_per_window=30):
     }
 
 
-def verify_full(path, probe_data=None, timeout=600):
+def verify_full(path, probe_data=None, timeout=600, cancel_check=None):
     """Phase 1: Continuous decode of video and audio streams to EOF with PTS tracking."""
     t0 = time.monotonic()
     if probe_data is None:
@@ -652,8 +683,26 @@ def verify_full(path, probe_data=None, timeout=600):
     expected_v_dur = (v_stream.get("duration") if v_stream else None) or probe_data.get("duration")
     expected_a_dur = (a_stream.get("duration") if a_stream else None) or probe_data.get("duration")
 
-    v_res = _decode_stream_pts(path, "v:0", timeout=timeout) if v_stream else None
-    a_res = _decode_stream_pts(path, "a:0", timeout=timeout) if a_stream else None
+    v_res = _decode_stream_pts(path, "v:0", timeout=timeout, cancel_check=cancel_check) if v_stream else None
+    if v_res and v_res.get("reason") == "cancelled":
+        return {
+            "state": "cancelled",
+            "coverage": "none",
+            "finding": "inconclusive",
+            "reasons": ["cancelled"],
+            "elapsed_sec": round(time.monotonic() - t0, 3),
+            "algorithm_version": ANALYZER_VERSION,
+        }
+    a_res = _decode_stream_pts(path, "a:0", timeout=timeout, cancel_check=cancel_check) if a_stream else None
+    if a_res and a_res.get("reason") == "cancelled":
+        return {
+            "state": "cancelled",
+            "coverage": "none",
+            "finding": "inconclusive",
+            "reasons": ["cancelled"],
+            "elapsed_sec": round(time.monotonic() - t0, 3),
+            "algorithm_version": ANALYZER_VERSION,
+        }
 
     if (v_res and not v_res.get("ok")) or (a_res and not a_res.get("ok")):
         err_reason = (v_res or {}).get("reason") or (a_res or {}).get("reason") or "decode_failed"
@@ -1423,6 +1472,58 @@ def compare_picture_at(path_a, path_b, time_a, time_b, probe_a=None, probe_b=Non
     return res
 
 
+def compare_picture_samples(path_a, path_b, probe_a=None, probe_b=None, alignment=None):
+    """Phase 3: Sample picture quality metrics across up to 3 aligned timestamps (no PNG stills)."""
+    if probe_a is None:
+        probe_a = probe_file(path_a)
+    if probe_b is None:
+        probe_b = probe_file(path_b)
+
+    offset = (alignment or {}).get("offset_sec") or 0.0
+    times = list((alignment or {}).get("evidence_timestamps") or [])[:3]
+    if not times:
+        dur_a = (probe_a.get("video_streams") or [{}])[0].get("duration") or probe_a.get("duration") or 0.0
+        if dur_a > 2.0:
+            times = [dur_a * 0.25, dur_a * 0.5, dur_a * 0.75]
+        else:
+            times = [0.0]
+
+    samples = []
+    for t_a in times:
+        t_b = max(0.0, t_a + offset)
+        s = compare_picture_at(path_a, path_b, t_a, t_b, probe_a, probe_b, include_stills=False)
+        if s.get("state") == "done":
+            samples.append(s)
+
+    if not samples:
+        return {"state": "failed", "coverage": "none", "error": "Could not decode picture samples"}
+
+    avg = lambda vals: round(sum(vals) / len(vals), 3)
+    all_warnings = sorted({w for s in samples for w in (s.get("warnings") or [])})
+    return {
+        "state": "done",
+        "coverage": "sampled",
+        "sample_count": len(samples),
+        "sample_timestamps": [s["time_a"] for s in samples],
+        "luma_rms_diff": avg([s["luma_rms_diff"] for s in samples]),
+        "metrics_a": {
+            "edge_energy": avg([s["metrics_a"]["edge_energy"] for s in samples]),
+            "high_freq_energy": avg([s["metrics_a"]["high_freq_energy"] for s in samples]),
+            "blockiness_ratio": avg([s["metrics_a"]["blockiness_ratio"] for s in samples]),
+        },
+        "metrics_b": {
+            "edge_energy": avg([s["metrics_b"]["edge_energy"] for s in samples]),
+            "high_freq_energy": avg([s["metrics_b"]["high_freq_energy"] for s in samples]),
+            "blockiness_ratio": avg([s["metrics_b"]["blockiness_ratio"] for s in samples]),
+        },
+        "aspect_ratio_differs": "aspect_ratio_differs" in all_warnings,
+        "letterbox_differs": "letterbox_differs" in all_warnings,
+        "warnings": all_warnings,
+        "caveat": "Noise and sharpening can raise edge/high-frequency scores; inspect visually.",
+        "algorithm_version": ANALYZER_VERSION,
+    }
+
+
 def _goertzel_power(samples, sample_rate, freq_hz):
     """Compute relative spectral power at freq_hz using Goertzel's algorithm (pure stdlib)."""
     n = len(samples)
@@ -1574,6 +1675,9 @@ def compare_audio(path_a, path_b, probe_a=None, probe_b=None, offset_sec=0.0):
 def recommend(files_by_id, pairs_by_key=None):
     """Deterministic recommendation engine following the 4 ordered rules.
 
+    Rule 1 (unique content, unique tracks, uncertain/missing alignment, missing integrity)
+    ALWAYS takes precedence over Rule 2 (damage) and Rules 3-4 (picture/motion/similar).
+    Never declares a winner from metadata/resolution alone without comparing footage.
     Result is independent of A/B ordering. Never preselects a deletion.
     """
     pairs_by_key = pairs_by_key or {}
@@ -1646,14 +1750,11 @@ def recommend(files_by_id, pairs_by_key=None):
             health[fid] = "unchecked"
             any_unverified_full = True
 
-    # Rule 2 check first if there are confirmed damaged files alongside healthy complete alternatives,
-    # BUT Rule 1 (missing data, uncertain alignment, unique footage/tracks) ALWAYS takes precedence
-    # for what could be lost!
     damaged_ids = [fid for fid in file_ids if health[fid] == "damaged"]
     healthy_ids = [fid for fid in file_ids if health[fid] == "no_issue_detected"]
     unchecked_ids = [fid for fid in file_ids if health[fid] in ("unchecked", "inconclusive", "missing_or_unreadable")]
 
-    # Check pair alignment / unique content / unique tracks
+    # Inspect pair alignment, unique content, and unique tracks
     uncertain_alignment = False
     unique_content_warnings = []
     unique_track_warnings = []
@@ -1691,9 +1792,31 @@ def recommend(files_by_id, pairs_by_key=None):
     warnings.extend(unique_content_warnings)
     warnings.extend(unique_track_warnings)
 
-    # Rule 2: Confirmed damage with at least one healthy alternative
+    # Rule 1 (HIGHEST PRIORITY): Unique footage, unique tracks, or uncertain alignment ALWAYS
+    # require manual review — even if another file is damaged!
+    if uncertain_alignment or unique_content_warnings or unique_track_warnings:
+        codes = []
+        if damaged_ids:
+            codes.append("confirmed_damage_present")
+        if uncertain_alignment:
+            codes.append("uncertain_alignment")
+        if unique_content_warnings:
+            codes.append("unique_footage_detected")
+        if unique_track_warnings:
+            codes.append("unique_tracks_detected")
+        return {
+            "decision": "review_manually",
+            "provisional": True,
+            "preferred_file_id": None,
+            "damaged_file_ids": damaged_ids,
+            "reason_codes": codes,
+            "warnings": warnings,
+            "untested_pairs": untested_pairs,
+            "evidence_links": evidence_links,
+        }
+
+    # Rule 2: Confirmed damage with at least one healthy alternative (and no unique-content conflicts)
     if damaged_ids and healthy_ids:
-        # Pick best healthy candidate by deterministic comparison (resolution, motion, size)
         def healthy_rank(fid):
             e = files_by_id[fid]
             v = ((e.get("probe") or {}).get("video_streams") or [{}])[0]
@@ -1705,42 +1828,30 @@ def recommend(files_by_id, pairs_by_key=None):
             return (is_full, px, rep_pen, fid)
 
         best_healthy = sorted(healthy_ids, key=healthy_rank, reverse=True)[0]
-        codes = ["confirmed_damage_avoided"]
-        if unique_content_warnings or unique_track_warnings or uncertain_alignment:
-            codes.append("check_unmatched_content")
         return {
             "decision": "prefer_file",
-            "provisional": any_unverified_full,
+            "provisional": any_unverified_full or len(tested_pairs) == 0,
             "preferred_file_id": best_healthy,
             "damaged_file_ids": damaged_ids,
-            "reason_codes": codes,
+            "reason_codes": ["confirmed_damage_avoided"],
             "warnings": warnings,
             "untested_pairs": untested_pairs,
             "evidence_links": evidence_links,
         }
 
-    # Rule 1: Missing data, uncertain alignment, unique footage, or unique tracks -> Review manually
-    if unchecked_ids or uncertain_alignment or unique_content_warnings or unique_track_warnings:
-        codes = []
-        if unchecked_ids:
-            codes.append("missing_integrity_data")
-        if uncertain_alignment:
-            codes.append("uncertain_alignment")
-        if unique_content_warnings:
-            codes.append("unique_footage_detected")
-        if unique_track_warnings:
-            codes.append("unique_tracks_detected")
+    # Missing integrity data -> Rule 1 review manually
+    if unchecked_ids:
         return {
             "decision": "review_manually",
-            "provisional": any_unverified_full,
+            "provisional": True,
             "preferred_file_id": None,
-            "reason_codes": codes,
+            "reason_codes": ["missing_integrity_data"],
             "warnings": warnings,
             "untested_pairs": untested_pairs,
             "evidence_links": evidence_links,
         }
 
-    # Check exact byte equality (only if sha256 was explicitly computed and matches)
+    # Exact byte equality (only when SHA-256 hashes were verified equal)
     hashes = {fid: files_by_id[fid].get("sha256") for fid in file_ids}
     if all(hashes.values()) and len(set(hashes.values())) == 1:
         return {
@@ -1753,7 +1864,6 @@ def recommend(files_by_id, pairs_by_key=None):
             "evidence_links": evidence_links,
         }
 
-    # Rule 3: Clear consistent lead on measured motion or resolution with comparable audio
     # Collect motion repeat evidence links
     for fid in file_ids:
         m = files_by_id[fid].get("motion") or {}
@@ -1766,6 +1876,41 @@ def recommend(files_by_id, pairs_by_key=None):
 
     if len(file_ids) == 2:
         a, b = file_ids[0], file_ids[1]
+        is_ab = f"{a}:{b}" in pairs_by_key
+        pair = pairs_by_key.get(f"{a}:{b}") or pairs_by_key.get(f"{b}:{a}") or {}
+        align = pair.get("align") or {}
+        pic = pair.get("picture_samples") or {}
+
+        # Require actual footage comparison (alignment + picture sampling) before ANY decision!
+        missing_comp = []
+        if align.get("state") != "done" or align.get("confidence") not in ("high", "medium"):
+            missing_comp.append("alignment_not_run")
+        if pic.get("state") != "done":
+            missing_comp.append("picture_not_compared")
+        if missing_comp:
+            return {
+                "decision": "review_manually",
+                "provisional": True,
+                "preferred_file_id": None,
+                "reason_codes": ["footage_not_compared"] + missing_comp,
+                "warnings": warnings,
+                "untested_pairs": untested_pairs,
+                "evidence_links": evidence_links,
+            }
+
+        # Crop / aspect ratio difference -> always manual review
+        if pic.get("aspect_ratio_differs") or pic.get("letterbox_differs"):
+            warnings.append({"code": "crop_or_aspect_differs", "pair": [a, b]})
+            return {
+                "decision": "review_manually",
+                "provisional": any_unverified_full,
+                "preferred_file_id": None,
+                "reason_codes": ["crop_or_aspect_differs"],
+                "warnings": warnings,
+                "untested_pairs": untested_pairs,
+                "evidence_links": evidence_links,
+            }
+
         ea, eb = files_by_id[a], files_by_id[b]
         va = ((ea.get("probe") or {}).get("video_streams") or [{}])[0]
         vb = ((eb.get("probe") or {}).get("video_streams") or [{}])[0]
@@ -1774,7 +1919,17 @@ def recommend(files_by_id, pairs_by_key=None):
         ma, mb = ea.get("motion") or {}, eb.get("motion") or {}
         rep_a, rep_b = ma.get("near_repeat_ratio"), mb.get("near_repeat_ratio")
 
-        # Check motion lead (only when clearly different, e.g. one has >=8% repeats and other <2%)
+        # Orient picture metrics to (a, b) regardless of cached pair order
+        pm_a = pic.get("metrics_a") if is_ab else pic.get("metrics_b")
+        pm_b = pic.get("metrics_b") if is_ab else pic.get("metrics_a")
+        pm_a = pm_a or {}
+        pm_b = pm_b or {}
+
+        edge_a, edge_b = pm_a.get("edge_energy") or 0.0, pm_b.get("edge_energy") or 0.0
+        blk_a, blk_b = pm_a.get("blockiness_ratio") or 1.0, pm_b.get("blockiness_ratio") or 1.0
+        rms_diff = pic.get("luma_rms_diff") or 0.0
+
+        # Motion winner (only when clearly different)
         motion_winner = None
         if rep_a is not None and rep_b is not None:
             if rep_a <= 0.02 and rep_b >= 0.08:
@@ -1782,26 +1937,36 @@ def recommend(files_by_id, pairs_by_key=None):
             elif rep_b <= 0.02 and rep_a >= 0.08:
                 motion_winner = b
 
-        res_winner = None
-        if px_a > px_b * 1.25:
-            res_winner = a
+        # Picture quality winner (NEVER from resolution alone — guards against upscales!)
+        picture_winner = None
+        picture_reason = None
+        if blk_b - blk_a >= 0.15 and edge_a >= edge_b * 0.92 and rms_diff >= 2.0:
+            picture_winner, picture_reason = a, "cleaner_picture_less_blocking"
+        elif blk_a - blk_b >= 0.15 and edge_b >= edge_a * 0.92 and rms_diff >= 2.0:
+            picture_winner, picture_reason = b, "cleaner_picture_less_blocking"
+        elif px_a > px_b * 1.25:
+            if edge_a > edge_b * 1.08 and blk_a <= blk_b + 0.10 and rms_diff >= 2.0:
+                picture_winner, picture_reason = a, "higher_resolution_with_measured_detail"
+            else:
+                warnings.append({"code": "possible_upscale_no_detail_gain", "file_id": a})
         elif px_b > px_a * 1.25:
-            res_winner = b
+            if edge_b > edge_a * 1.08 and blk_b <= blk_a + 0.10 and rms_diff >= 2.0:
+                picture_winner, picture_reason = b, "higher_resolution_with_measured_detail"
+            else:
+                warnings.append({"code": "possible_upscale_no_detail_gain", "file_id": b})
 
-        # Check audio bandwidth trade-off
-        pair = pairs_by_key.get(f"{a}:{b}") or pairs_by_key.get(f"{b}:{a}") or {}
+        # Audio bandwidth trade-off
         aud = pair.get("audio") or {}
-        bw_a = (aud.get("measured_a") or {}).get("approx_bandwidth_hz") if f"{a}:{b}" in pairs_by_key else (aud.get("measured_b") or {}).get("approx_bandwidth_hz")
-        bw_b = (aud.get("measured_b") or {}).get("approx_bandwidth_hz") if f"{a}:{b}" in pairs_by_key else (aud.get("measured_a") or {}).get("approx_bandwidth_hz")
+        bw_a = (aud.get("measured_a") or {}).get("approx_bandwidth_hz") if is_ab else (aud.get("measured_b") or {}).get("approx_bandwidth_hz")
+        bw_b = (aud.get("measured_b") or {}).get("approx_bandwidth_hz") if is_ab else (aud.get("measured_a") or {}).get("approx_bandwidth_hz")
         audio_winner = None
         if bw_a and bw_b and bw_a >= bw_b * 1.5:
             audio_winner = a
         elif bw_a and bw_b and bw_b >= bw_a * 1.5:
             audio_winner = b
 
-        video_winner = motion_winner or res_winner
-        if motion_winner and res_winner and motion_winner != res_winner:
-            # Conflicting video dimensions -> manual review
+        video_winner = motion_winner or picture_winner
+        if motion_winner and picture_winner and motion_winner != picture_winner:
             return {
                 "decision": "review_manually",
                 "provisional": any_unverified_full,
@@ -1828,8 +1993,8 @@ def recommend(files_by_id, pairs_by_key=None):
             codes = []
             if motion_winner:
                 codes.append("cleaner_motion_fewer_repeats")
-            if res_winner:
-                codes.append("higher_resolution_complete")
+            if picture_winner and picture_reason:
+                codes.append(picture_reason)
             return {
                 "decision": "prefer_file",
                 "provisional": any_unverified_full,
@@ -1840,7 +2005,7 @@ def recommend(files_by_id, pairs_by_key=None):
                 "evidence_links": evidence_links,
             }
 
-        # Rule 4: Comparable across checked dimensions -> Similar in samples
+        # Rule 4: Comparable across checked dimensions (alignment + picture samples confirmed!)
         size_a = (ea.get("probe") or {}).get("size") or 0
         size_b = (eb.get("probe") or {}).get("size") or 0
         smaller_id = a if size_a <= size_b else b

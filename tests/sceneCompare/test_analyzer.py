@@ -86,21 +86,86 @@ class TestRecommendationEngine(unittest.TestCase):
         self.assertIn(["1", "2"], rec["untested_pairs"])
         self.assertIn(["2", "3"], rec["untested_pairs"])
 
+    def _compared_pair(self, edge_a=12.0, edge_b=12.0, blk_a=1.0, blk_b=1.0, rms=1.5, **extra):
+        pair = {
+            "align": {"state": "done", "confidence": "high", "drift_or_cut_detected": False},
+            "picture_samples": {
+                "state": "done",
+                "luma_rms_diff": rms,
+                "metrics_a": {"edge_energy": edge_a, "high_freq_energy": 10.0, "blockiness_ratio": blk_a},
+                "metrics_b": {"edge_energy": edge_b, "high_freq_energy": 10.0, "blockiness_ratio": blk_b},
+                "aspect_ratio_differs": False,
+                "letterbox_differs": False,
+            },
+        }
+        pair.update(extra)
+        return pair
+
+    def test_no_premature_recommendation_without_footage_comparison(self):
+        # Equal resolutions, both fully verified, NO alignment/picture comparison -> MUST abstain
+        eq_files = {
+            "1": self._entry("1", w=1920, h=1080, size=2_000_000, finding="no_issue_detected"),
+            "2": self._entry("2", w=1920, h=1080, size=1_200_000, finding="no_issue_detected"),
+        }
+        r_eq = analyzer.recommend(eq_files)
+        self.assertEqual(r_eq["decision"], "review_manually")
+        self.assertTrue(r_eq["provisional"])
+        self.assertIn("footage_not_compared", r_eq["reason_codes"])
+
+        # Different resolutions, both fully verified, NO alignment/picture comparison -> MUST abstain
+        diff_files = {
+            "1": self._entry("1", w=1920, h=1080, finding="no_issue_detected"),
+            "2": self._entry("2", w=1280, h=720, finding="no_issue_detected"),
+        }
+        r_diff = analyzer.recommend(diff_files)
+        self.assertEqual(r_diff["decision"], "review_manually")
+        self.assertTrue(r_diff["provisional"])
+        self.assertIn("footage_not_compared", r_diff["reason_codes"])
+
+    def test_upscaled_blocky_file_does_not_beat_clean_original(self):
+        files = {
+            "1": self._entry("1", w=1920, h=1080, finding="no_issue_detected"),
+            "2": self._entry("2", w=1280, h=720, finding="no_issue_detected"),
+        }
+        # File 1 is higher res but blockier and no sharper than File 2
+        pairs = {"1:2": self._compared_pair(edge_a=10.0, edge_b=11.0, blk_a=1.35, blk_b=1.02, rms=4.5)}
+        rec = analyzer.recommend(files, pairs)
+        self.assertEqual(rec["decision"], "prefer_file")
+        self.assertEqual(rec["preferred_file_id"], "2")
+        self.assertIn("cleaner_picture_less_blocking", rec["reason_codes"])
+
+    def test_unique_content_or_tracks_overrides_damaged_preference(self):
+        files = {
+            "1": self._entry("1", w=800, h=600, finding="damaged"),
+            "2": self._entry("2", w=800, h=600, finding="no_issue_detected"),
+        }
+        pairs = {
+            "1:2": {
+                "align": {"state": "done", "confidence": "high", "extra_start_a_sec": 12.0},
+                "audio": {"state": "done", "track_diff": True, "track_count_a": 2, "track_count_b": 1},
+            }
+        }
+        rec = analyzer.recommend(files, pairs)
+        self.assertEqual(rec["decision"], "review_manually")
+        self.assertIn("unique_footage_detected", rec["reason_codes"])
+        self.assertIn("unique_tracks_detected", rec["reason_codes"])
+        self.assertEqual(rec["damaged_file_ids"], ["1"])
+
     def test_conflicting_audio_video_winners_abstains(self):
         files = {
             "1": self._entry("1", w=1920, h=1080, finding="no_issue_detected"),
             "2": self._entry("2", w=1280, h=720, finding="no_issue_detected"),
         }
         pairs = {
-            "1:2": {
-                "align": {"state": "done", "confidence": "high"},
-                "audio": {
+            "1:2": self._compared_pair(
+                edge_a=18.0, edge_b=12.0, blk_a=1.0, blk_b=1.0, rms=5.0,
+                audio={
                     "state": "done",
                     "track_diff": False,
                     "measured_a": {"approx_bandwidth_hz": 4000},
                     "measured_b": {"approx_bandwidth_hz": 16000},
                 },
-            }
+            )
         }
         rec = analyzer.recommend(files, pairs)
         self.assertEqual(rec["decision"], "review_manually")
@@ -111,10 +176,12 @@ class TestRecommendationEngine(unittest.TestCase):
             "1": self._entry("1", w=1920, h=1080, size=2_000_000, finding="no_issue_detected"),
             "2": self._entry("2", w=1920, h=1080, size=1_200_000, finding="no_issue_detected"),
         }
-        rec = analyzer.recommend(files)
+        pairs = {"1:2": self._compared_pair(edge_a=12.0, edge_b=12.1, blk_a=1.0, blk_b=1.01, rms=0.8)}
+        rec = analyzer.recommend(files, pairs)
         self.assertEqual(rec["decision"], "similar_in_samples")
         self.assertEqual(rec["smaller_file_id"], "2")
         self.assertEqual(rec["space_saved_bytes"], 800_000)
+        self.assertFalse(rec["provisional"])
 
     def test_byte_identical_only_with_sha256(self):
         files = {
@@ -289,6 +356,11 @@ class TestSyntheticFixtures(unittest.TestCase):
         ba = analyzer.align_pair(self.trimmed_intro, self.clean_30, max_offset_sec=5.0, num_windows=2, window_sec=2.0)
         self.assertIn(ba["confidence"], ("high", "medium"))
         self.assertAlmostEqual(ba["offset_sec"], 2.0, delta=0.25)
+
+    def test_verify_full_immediate_cancellation(self):
+        res = analyzer.verify_full(self.clean_30, cancel_check=lambda: True)
+        self.assertEqual(res["state"], "cancelled")
+        self.assertIn("cancelled", res["reasons"])
 
     def test_picture_and_audio_comparison(self):
         pic = analyzer.compare_picture_at(self.clean_30, self.trimmed_intro, 3.0, 1.0, include_stills=True)

@@ -115,6 +115,27 @@ class TestBackendAdapter(unittest.TestCase):
         self.assertTrue(os.path.isdir(self.cache_dir))
         self.assertGreater(len(os.listdir(self.cache_dir)), 0)
 
+    def test_fingerprints_and_cancel_modes(self):
+        cache = analyzer.AnalysisCache(self.cache_dir)
+        fp_res = backend.handle_request(
+            {"args": {"mode": "fingerprints", "scene_id": "42"}},
+            gql_fn=self._mock_gql,
+            cache=cache,
+        )
+        self.assertIn("11", fp_res["fingerprints"])
+        self.assertIn("mtime_ns", fp_res["fingerprints"]["11"])
+        self.assertEqual(fp_res["missing"], ["13"])
+
+        cancel_res = backend.handle_request(
+            {"args": {"mode": "cancel", "job_id": "test_job_1"}},
+            gql_fn=self._mock_gql,
+            cache=cache,
+        )
+        self.assertEqual(cancel_res["cancelled_job_id"], "test_job_1")
+        flag = os.path.join(self.cache_dir, "cancel_test_job_1.flag")
+        self.assertTrue(os.path.isfile(flag))
+        os.unlink(flag)
+
 
 if __name__ == "__main__":
     unittest.main()

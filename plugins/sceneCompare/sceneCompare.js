@@ -104,9 +104,11 @@
     targetId,
     successorId,
     expectedFiles,
+    expectedFingerprints,
     gqlFn,
     cleanupFn,
     fetchSceneFn,
+    fetchFingerprintsFn,
   }) {
     // 1. Recheck live scene membership & primary before mutating
     const freshScene = await fetchSceneFn(sceneId);
@@ -118,6 +120,23 @@
 
     if (expectedIds !== freshIds || expectedPrimary !== freshPrimary) {
       return { ok: false, stage: "stale_state", error: "Scene files or primary changed; confirmation discarded." };
+    }
+
+    // 2. Recheck disk fingerprints (size + mtime_ns) so a file replaced under the same ID aborts deletion
+    if (expectedFingerprints && fetchFingerprintsFn) {
+      const fpRes = await fetchFingerprintsFn(sceneId);
+      const freshFps = fpRes?.fingerprints || {};
+      for (const fid of Object.keys(expectedFingerprints)) {
+        const exp = expectedFingerprints[fid];
+        const cur = freshFps[fid];
+        if (!cur || cur.size !== exp.size || cur.mtime_ns !== exp.mtime_ns) {
+          return {
+            ok: false,
+            stage: "fingerprint_changed",
+            error: `File #${fid} changed on disk since comparison; confirmation discarded.`,
+          };
+        }
+      }
     }
 
     await cleanupFn(sceneId).catch(() => {});
@@ -375,12 +394,14 @@
       this.scene = null;
       this.streams = {};
       this.audioInfo = {};
+      this.fingerprints = {};
       this.missingIds = [];
       this.binaries = { ffmpeg: true, ffprobe: true };
       this.analysis = null; // versioned report from backend analyze
       this.analysisBusy = false;
       this.analysisStatus = "";
       this.analysisCancelled = false;
+      this._activeJobId = null;
       this.showDetails = false;
       this.tableSorted = false;
 
@@ -480,10 +501,15 @@
       this.sceneId = String(sceneId);
       setQuerySceneId(this.sceneId);
 
+      if (this._activeJobId) {
+        runOp({ mode: "cancel", job_id: this._activeJobId }).catch(() => {});
+        this._activeJobId = null;
+      }
       this.analysisCancelled = true;
       this.analysisBusy = false;
       this.analysisStatus = "";
       this.analysis = null;
+      this.fingerprints = {};
       this.confirmDeleteSide = null;
       this.offsetB = 0;
       this.zoomLevel = 1;
@@ -518,6 +544,7 @@
         this.scene = scene;
         this.streams = (prep && prep.streams) || {};
         this.audioInfo = (prep && prep.audio_info) || {};
+        this.fingerprints = (prep && prep.fingerprints) || {};
         this.missingIds = (prep && prep.missing) || [];
         this.binaries = (prep && prep.binaries) || { ffmpeg: true, ffprobe: true };
 
@@ -859,7 +886,10 @@
       this.el.querySelector("#sc-run-picture")?.addEventListener("click", () => this._runPictureInspect());
       this.el.querySelector("#sc-cancel-analysis")?.addEventListener("click", () => {
         this.analysisCancelled = true;
-        this.analysisStatus = "Cancelling after current step…";
+        this.analysisStatus = "Stopping FFmpeg…";
+        if (this._activeJobId) {
+          runOp({ mode: "cancel", job_id: this._activeJobId }).catch(() => {});
+        }
         this._updateAnalysisPanelInPlace();
       });
       this.el.querySelector("#sc-swap-ab")?.addEventListener("click", () => {
@@ -957,14 +987,22 @@
           this.analysisStatus = `Full verify ${i + 1}/${files.length}: ${f.basename}…`;
           this._updateAnalysisPanelInPlace();
 
+          const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+          this._activeJobId = jobId;
           const rep = await runOp({
             mode: "analyze",
             scene_id: this.sceneId,
             file_ids: [String(f.id)],
             check: "full",
             refresh: false,
+            job_id: jobId,
           });
+          this._activeJobId = null;
           if (this.destroyed || token !== this._loadToken) return;
+          if (rep && rep.cancelled) {
+            this.analysisCancelled = true;
+            break;
+          }
           this.analysis = rep;
         }
         this.analysisStatus = this.analysisCancelled ? "Verification cancelled." : "";
@@ -1980,9 +2018,11 @@
           targetId,
           successorId,
           expectedFiles: files,
+          expectedFingerprints: this.fingerprints,
           gqlFn: gql,
           cleanupFn: (sid) => runOp({ mode: "cleanup", scene_id: sid }),
           fetchSceneFn: fetchScene,
+          fetchFingerprintsFn: (sid) => runOp({ mode: "fingerprints", scene_id: sid }),
         });
 
         if (!res.ok) {
@@ -2077,6 +2117,10 @@
     destroy() {
       this.destroyed = true;
       this.analysisCancelled = true;
+      if (this._activeJobId) {
+        runOp({ mode: "cancel", job_id: this._activeJobId }).catch(() => {});
+        this._activeJobId = null;
+      }
       this._stopDriftTimer();
       this._stopLoopTimer();
       document.removeEventListener("keydown", this._onKeyDown);

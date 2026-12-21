@@ -119,4 +119,32 @@ assert.equal(api.isAcceptedEntryValid(newEntry, modifiedFiles), false, "Modified
   assert.deepEqual(Array.from(mutations[1].vars.ids), ["1"]);
 }
 
+{
+  const mutations = [];
+  const fpChanged = await api.executeSafeDelete({
+    sceneId: "42",
+    targetId: "1",
+    successorId: "3",
+    expectedFiles: threeFiles,
+    expectedFingerprints: {
+      "1": { size: 100, mtime_ns: 1111 },
+      "2": { size: 200, mtime_ns: 2222 },
+      "3": { size: 150, mtime_ns: 3333 },
+    },
+    gqlFn: async (q) => mutations.push(q),
+    cleanupFn: async () => {},
+    fetchSceneFn: async () => ({ id: "42", files: threeFiles }),
+    fetchFingerprintsFn: async () => ({
+      fingerprints: {
+        "1": { size: 100, mtime_ns: 1111 },
+        "2": { size: 200, mtime_ns: 2222 },
+        "3": { size: 150, mtime_ns: 9999 }, // replaced on disk under same ID!
+      },
+    }),
+  });
+  assert.equal(fpChanged.ok, false);
+  assert.equal(fpChanged.stage, "fingerprint_changed");
+  assert.equal(mutations.length, 0, "Replaced file on disk must abort before any GraphQL mutation");
+}
+
 console.log("All SceneCompare UI logic tests passed!");
