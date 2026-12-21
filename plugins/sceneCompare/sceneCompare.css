@@ -657,3 +657,34 @@
 .sc-toast-error {
   background: #c92a2a;
 }
+
+/* Keep the decision and next action readable alongside long filenames. */
+.sc-rec-text {
+  flex: 1 1 24rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  gap: 4px 12px;
+}
+.sc-rec-text small, .sc-rec-text details, .sc-pair-verdict {
+  flex-basis: 100%;
+  font-size: 12px;
+}
+.sc-rec-text small { color: #c1d4eb; }
+.sc-rec-text summary { cursor: pointer; }
+.sc-rec-text [data-pair-a] {
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+  margin: 4px 4px 0 0;
+}
+.sc-summary-table td:nth-child(2) {
+  min-width: 10rem;
+  max-width: 26rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.sc-summary-table .sc-metric {
+  display: block;
+  color: #c1d4eb;
+  font-variant-numeric: tabular-nums;
+}

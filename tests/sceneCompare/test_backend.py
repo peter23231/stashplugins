@@ -61,6 +61,24 @@ class TestBackendAdapter(unittest.TestCase):
             }
         return {"findScene": None}
 
+    def test_swapped_pair_reuses_visual_evidence_and_corrects_audio_offset(self):
+        cache = analyzer.AnalysisCache(self.cache_dir)
+        def analyze(ids, check, offset=0):
+            return backend.analyze_scene({}, {
+                "scene_id": "42", "file_ids": ids, "check": check, "offset_sec": offset,
+                "num_windows": 1, "window_sec": 1,
+            }, gql_fn=self._mock_gql, cache=cache)["pairs"]["11:12"]
+
+        visual = analyze(["12", "11"], "align")
+        self.assertIn("picture_samples", visual)
+        self.assertIn("recommendation", visual)
+        self.assertNotIn("13", visual["recommendation"].get("damaged_file_ids", []))
+        first = analyze(["11", "12"], "audio", 0.1)
+        self.assertEqual(first["audio"]["offset_sec"], 0.1)
+        second = analyze(["12", "11"], "audio", 0.25)
+        self.assertEqual(second["audio"]["offset_sec"], -0.25)
+        self.assertEqual(second["picture_samples"], visual["picture_samples"])
+
     def test_prepare_and_cleanup_with_missing_file(self):
         cache = analyzer.AnalysisCache(self.cache_dir)
         out = backend.handle_request(

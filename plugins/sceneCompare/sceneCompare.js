@@ -57,45 +57,75 @@
     })[0];
   }
 
-  function formatRecommendationSummary(rec, filesById) {
-    if (!rec) return { tone: "neutral", headline: "Run Quick Check or Verify Full to inspect completeness.", detail: "" };
-    const prov = rec.provisional ? "Provisional: " : "";
-    const prefFile = rec.preferred_file_id ? filesById[String(rec.preferred_file_id)] : null;
-    const prefName = prefFile ? prefFile.basename : rec.preferred_file_id ? `File #${rec.preferred_file_id}` : "";
+  function activePair(pairs, left, right) {
+    const direct = pairs?.[`${left}:${right}`];
+    if (direct) return direct;
+    const rev = pairs?.[`${right}:${left}`];
+    if (!rev) return null;
+    const audio = rev.audio;
+    const pic = rev.picture_samples;
+    return {
+      ...rev,
+      audio: audio && {
+        ...audio,
+        track_count_a: audio.track_count_b, track_count_b: audio.track_count_a,
+        measured_a: audio.measured_b, measured_b: audio.measured_a,
+        loudness_match_db_b: audio.loudness_match_db_b == null ? null : -audio.loudness_match_db_b,
+      },
+      picture_samples: pic && { ...pic, metrics_a: pic.metrics_b, metrics_b: pic.metrics_a },
+    };
+  }
 
-    if (rec.decision === "identical") {
-      return {
-        tone: "prefer",
-        headline: `Verified byte-identical copies.`,
-        detail: "SHA-256 hashes match exactly.",
-      };
+  const reasons = {
+    confirmed_damage_present: "At least one copy has decoding errors.",
+    confirmed_damage_avoided: "The other copy has decoding errors. Check the ending before removing it.",
+    no_complete_copy: "No complete alternative was found.",
+    unique_footage_detected: "One copy may include extra footage.",
+    unique_tracks_detected: "Audio tracks or languages differ.",
+    uncertain_alignment: "The footage could not be matched reliably. Check for different edits.",
+    missing_integrity_data: "A file is unavailable, unchecked or has an inconclusive integrity result.",
+    footage_not_compared: "Select each unchecked pair and run Compare A/B.",
+    crop_or_aspect_differs: "Framing differs. Check the image edges.",
+    multiple_healthy_candidates: "Several copies passed integrity checks. Compare their details below.",
+    conflicting_video_tradeoff: "The clearer picture and smoother motion are in different files.",
+    conflicting_audio_video_winners: "The stronger video and wider audio bandwidth are in different files.",
+    audio_difference: "Measured audio bandwidth differs. Listen to both copies.",
+    cleaner_motion_fewer_repeats: "Fewer repeated frames in the samples.",
+    cleaner_picture_less_blocking: "Lower measured blocking in matched frames.",
+    higher_resolution_with_measured_detail: "Higher resolution with more measured edge detail.",
+  };
+
+  function formatRecommendationSummary(rec, filesById) {
+    if (!rec) return {
+      tone: "neutral", headline: "Choose two files to compare",
+      detail: "Compare A/B checks each file’s integrity and samples picture, motion and sound for the selected pair.",
+    };
+    const name = (id) => filesById[String(id)]?.basename || `File #${id}`;
+    const detail = (rec.reason_codes || []).map(code => reasons[code]).filter(Boolean);
+    const pending = rec.untested_pairs || [];
+    if (pending.length && !rec.reason_codes?.includes("footage_not_compared")) {
+      detail.push("Some pairs still need a visual comparison.");
     }
-    if (rec.decision === "prefer_file") {
-      const reasons = (rec.reason_codes || []).join(", ");
-      const damaged = (rec.damaged_file_ids || []).length > 0;
-      return {
-        tone: damaged ? "damaged" : "prefer",
-        headline: `${prov}Prefer ${prefName}`,
-        detail: damaged
-          ? `Confirmed damage detected on another copy (${reasons}). Verify unmatched content before deleting.`
-          : `Lead on measured evidence (${reasons}).`,
-      };
+    if (rec.warnings?.some(w => w.code === "audio_unchecked")) detail.push("Audio checks are incomplete.");
+    if (rec.provisional && ["prefer_file", "similar_in_samples"].includes(rec.decision) &&
+        !rec.warnings?.some(w => w.code === "audio_unchecked")) {
+      detail.push("Run Verify Full before removing a copy.");
+    }
+    const prefix = rec.provisional ? "Provisional · " : "";
+    if (rec.decision === "identical") {
+      return { tone: "prefer", headline: "Byte-identical copies", detail: "SHA-256 hashes match." };
     }
     if (rec.decision === "similar_in_samples") {
-      const smaller = rec.smaller_file_id ? filesById[String(rec.smaller_file_id)] : null;
-      const saved = rec.space_saved_bytes ? fmtBytes(rec.space_saved_bytes) : "";
-      return {
-        tone: "neutral",
-        headline: `${prov}Similar in checked samples.`,
-        detail: smaller && saved ? `Keeping ${smaller.basename} saves ${saved}.` : "No clear sampled advantage.",
-      };
+      if (rec.smaller_file_id && rec.space_saved_bytes) {
+        detail.unshift(`${name(rec.smaller_file_id)} uses ${fmtBytes(rec.space_saved_bytes)} less space.`);
+      }
+      return { tone: "neutral", headline: prefix + "Similar in the samples", detail: detail.join(" ") };
     }
+    const prefer = rec.decision === "prefer_file";
     return {
-      tone: "warn",
-      headline: `${prov}Review manually.`,
-      detail: (rec.reason_codes || []).length
-        ? `Reasons: ${(rec.reason_codes || []).join(", ")}.`
-        : "Insufficient or conflicting evidence.",
+      tone: rec.damaged_file_ids?.length ? "damaged" : prefer && !rec.provisional ? "prefer" : "warn",
+      headline: prefer ? prefix + "Prefer " + name(rec.preferred_file_id) : "Review manually",
+      detail: detail.join(" ") || "There is not enough evidence to choose a copy.",
     };
   }
 
@@ -182,7 +212,7 @@
 
   function fmtBytes(bytes) {
     if (!bytes && bytes !== 0) return "—";
-    const units = ["B", "KB", "MB", "GB", "TB"];
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
     let val = bytes;
     let i = 0;
     while (val >= 1024 && i < units.length - 1) {
@@ -232,6 +262,7 @@
       computeOffsetOnSwap,
       chooseDefaultSuccessor,
       formatRecommendationSummary,
+      activePair,
       executeSafeDelete,
       fmtBytes,
       fmtBitrate,
@@ -561,7 +592,7 @@
         // Load any already-cached analysis for this scene without running heavy decodes
         runOp({ mode: "analyze", scene_id: this.sceneId, check: "recommend" })
           .then((rep) => {
-            if (this.destroyed || token !== this._loadToken) return;
+            if (this.destroyed || token !== this._loadToken || this.analysisBusy || this.analysis) return;
             this.analysis = rep;
             this._updateAnalysisPanelInPlace();
           })
@@ -610,12 +641,7 @@
     }
 
     _getActivePairReport() {
-      if (!this.analysis?.pairs || !this.leftId || !this.rightId) return null;
-      return (
-        this.analysis.pairs[`${this.leftId}:${this.rightId}`] ||
-        this.analysis.pairs[`${this.rightId}:${this.leftId}`] ||
-        null
-      );
+      return activePair(this.analysis?.pairs, this.leftId, this.rightId);
     }
 
     _getActivePairOffset() {
@@ -768,6 +794,10 @@
           const motion = frep?.motion;
           const aInfo = this.audioInfo[fid] || {};
           const isDamaged = integrity?.finding === "damaged";
+          const picture = isA ? pairRep?.picture_samples?.metrics_a : isB ? pairRep?.picture_samples?.metrics_b : null;
+          const audio = isA ? pairRep?.audio?.measured_a : isB ? pairRep?.audio?.measured_b : null;
+          const bandwidth = audio?.approx_bandwidth_hz;
+          const missingTail = integrity?.missing_video_tail_sec;
 
           let covText = `${fmtTime(f.duration)} (meta)`;
           if (integrity && integrity.state === "done") {
@@ -801,10 +831,16 @@
                 ${isPrimary ? `<span class="sc-badge sc-badge-primary">Primary</span> ` : ""}
                 <strong>${escHtml(f.basename)}</strong>
               </td>
-              <td>${escHtml(covText)}</td>
+              <td>${escHtml(covText)}
+                ${missingTail > 1 ? `<strong class="sc-metric">Possible gap · ${fmtTime(missingTail)}</strong>` : ""}
+              </td>
               <td>${escHtml(motionText)}</td>
-              <td>${escHtml(picText)}</td>
-              <td>${escHtml(audText)}</td>
+              <td>${escHtml(picText)}
+                ${picture ? `<span class="sc-metric">Edge detail ${picture.edge_energy} · Blocking ${picture.blockiness_ratio}</span>` : ""}
+              </td>
+              <td>${escHtml(audText)}
+                ${bandwidth ? `<span class="sc-metric">Measured up to ${(bandwidth / 1000).toFixed(1)} kHz</span>` : ""}
+              </td>
               <td>${fmtBytes(f.size)}</td>
               <td>${this._evidenceBadgeHtml(frep)}</td>
             </tr>
@@ -812,6 +848,17 @@
         })
         .join("");
 
+      const pic = pairRep?.picture_samples;
+      const pairSummary = pairRep?.recommendation
+        ? formatRecommendationSummary(pairRep.recommendation, filesById) : null;
+      const pairStats = [
+        pairAlign ? `Sync ${fmtOffset(pairAlign.offset)} · ${pairAlign.align.confidence} confidence` : null,
+        pic?.state === "done" ? `${pic.sample_count} picture samples` : null,
+        pairRep?.audio?.state === "done" ? `Audio tracks ${pairRep.audio.track_count_a} / ${pairRep.audio.track_count_b}` : null,
+      ].filter(Boolean);
+      const pending = (rec?.untested_pairs || []).map(([a,b]) =>
+        `<button class="sc-btn sc-btn-sm" data-pair-a="${escHtml(a)}" data-pair-b="${escHtml(b)}">Select ${escHtml(filesById[a]?.basename)} ↔ ${escHtml(filesById[b]?.basename)}</button>`
+      ).join("");
       const detailsHtml = this.showDetails
         ? `<div class="sc-summary-details">
             <div><strong>Pair (${escHtml(this.leftId)} vs ${escHtml(this.rightId)}):</strong>
@@ -819,6 +866,7 @@
               ${pairRep?.motion_pair?.applicable ? ` · Intermediate frames: ${escHtml(pairRep.motion_pair.classification)}` : ""}
               ${pairRep?.audio?.state === "done" ? ` · Audio tracks: ${pairRep.audio.track_count_a} vs ${pairRep.audio.track_count_b}, loudness delta: ${pairRep.audio.loudness_match_db_b ?? "—"} dB` : ""}
             </div>
+            ${pic?.state === "done" ? "<div>Lower blocking is generally better. Noise and sharpening can raise edge detail. Inspect matched frames before deciding.</div>" : ""}
             ${rec?.untested_pairs?.length ? `<div><strong>Untested pairs:</strong> ${rec.untested_pairs.map((p) => `#${p[0]} vs #${p[1]}`).join(", ")}</div>` : ""}
           </div>`
         : "";
@@ -826,6 +874,7 @@
       return `
         <div class="sc-analysis-toolbar">
           <div class="sc-analysis-actions">
+            <button class="sc-btn sc-btn-sm sc-btn-primary" id="sc-compare" ${this.analysisBusy || noFfmpeg ? "disabled" : ""}>Compare A/B</button>
             <button class="sc-btn sc-btn-sm" id="sc-run-quick" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Decode start/middle/end windows on all files">Quick Check</button>
             <button class="sc-btn sc-btn-sm" id="sc-run-full" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Decode entire files to EOF (1 file at a time)">Verify Full</button>
             <button class="sc-btn sc-btn-sm" id="sc-run-motion" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Sample motion, VFR, and align A/B">Motion &amp; Sync</button>
@@ -834,7 +883,7 @@
             <button class="sc-btn sc-btn-sm" id="sc-swap-ab" title="Swap A and B panes (negates offset)">⇄ Swap A/B</button>
             <button class="sc-btn sc-btn-sm" id="sc-sort-table" title="Sort table by resolution">${this.tableSorted ? "Order: Res" : "Sort by Res"}</button>
             <button class="sc-btn sc-btn-sm" id="sc-toggle-details">${this.showDetails ? "Hide Details" : "Details"}</button>
-            <button class="sc-btn sc-btn-sm" id="sc-run-refresh" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Re-run Quick Check bypassing cache">↻ Refresh</button>
+            <button class="sc-btn sc-btn-sm" id="sc-run-refresh" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Re-run integrity and selected pair checks without cached samples">↻ Recompare</button>
             ${applySyncBtn}
           </div>
           <div class="sc-analysis-status">
@@ -843,10 +892,13 @@
             ${this.analysisBusy ? `<button class="sc-btn sc-btn-sm sc-btn-danger" id="sc-cancel-analysis">Cancel</button>` : ""}
           </div>
         </div>
-        <div class="sc-rec-banner ${recToneClass}">
+        <div class="sc-rec-banner ${recToneClass}" aria-live="polite">
           <div class="sc-rec-text">
-            <strong>${escHtml(summary.headline)}</strong>
+            <strong>${files.length > 2 ? "Whole scene · " : ""}${escHtml(summary.headline)}</strong>
             <span>${escHtml(summary.detail)}</span>
+            ${pairSummary ? `<div class="sc-pair-verdict"><strong>Selected pair only · ${escHtml(pairSummary.headline)}</strong> ${escHtml(pairSummary.detail)}</div>` : ""}
+            ${pairStats.length ? `<small>Selected A/B · ${escHtml(pairStats.join(" · "))}</small>` : ""}
+            ${pending ? `<details><summary>Unchecked pairs (${rec.untested_pairs.length})</summary>${pending}</details>` : ""}
           </div>
           <div class="sc-rec-links">${evidenceBtns}</div>
         </div>
@@ -878,15 +930,24 @@
     }
 
     _bindAnalysisPanelEvents() {
-      this.el.querySelector("#sc-run-quick")?.addEventListener("click", () => this._runAnalysisBatch("quick", false));
-      this.el.querySelector("#sc-run-refresh")?.addEventListener("click", () => this._runAnalysisBatch("quick", true));
+      this.el.querySelector("#sc-compare")?.addEventListener("click", () => this._runComparison(false));
+      this.el.querySelectorAll("[data-pair-a]").forEach(btn => btn.addEventListener("click", () => {
+        if (this.analysisBusy) return;
+        this.leftId = btn.dataset.pairA;
+        this.rightId = btn.dataset.pairB;
+        this.offsetB = 0;
+        this.confirmDeleteSide = null;
+        this._render();
+      }));
+      this.el.querySelector("#sc-run-quick")?.addEventListener("click", () => this._runChecks(["quick"]));
+      this.el.querySelector("#sc-run-refresh")?.addEventListener("click", () => this._runComparison(true));
       this.el.querySelector("#sc-run-full")?.addEventListener("click", () => this._runFullVerification());
-      this.el.querySelector("#sc-run-motion")?.addEventListener("click", () => this._runPairAnalysis("align"));
-      this.el.querySelector("#sc-run-audio")?.addEventListener("click", () => this._runPairAnalysis("audio"));
+      this.el.querySelector("#sc-run-motion")?.addEventListener("click", () => this._runChecks(["align"]));
+      this.el.querySelector("#sc-run-audio")?.addEventListener("click", () => this._runChecks(["audio"]));
       this.el.querySelector("#sc-run-picture")?.addEventListener("click", () => this._runPictureInspect());
       this.el.querySelector("#sc-cancel-analysis")?.addEventListener("click", () => {
         this.analysisCancelled = true;
-        this.analysisStatus = "Stopping FFmpeg…";
+        this.analysisStatus = this._activeJobId ? "Stopping FFmpeg…" : "Stopping after this check…";
         if (this._activeJobId) {
           runOp({ mode: "cancel", job_id: this._activeJobId }).catch(() => {});
         }
@@ -942,32 +1003,45 @@
       });
     }
 
-    async _runAnalysisBatch(check, refresh) {
-      if (this.analysisBusy || !this.sceneId) return;
+    _runComparison(refresh) {
+      return this._runChecks(["quick", "align", "audio"], refresh);
+    }
+
+    async _runChecks(checks, refresh = false) {
+      if (this.analysisBusy || !this.sceneId || !this.leftId || !this.rightId) return;
       const token = this._loadToken;
+      const ids = [String(this.leftId), String(this.rightId)];
+      const current = () => !this.destroyed && token === this._loadToken;
+      const labels = { quick: "Checking integrity", align: "Matching footage and measuring motion and picture", audio: "Comparing sound" };
+      let offset = this.offsetB;
       this.analysisBusy = true;
       this.analysisCancelled = false;
-      this.analysisStatus = `Running ${check} check…`;
-      this._updateAnalysisPanelInPlace();
-
       try {
-        const rep = await runOp({
-          mode: "analyze",
-          scene_id: this.sceneId,
-          check,
-          refresh,
-        });
-        if (this.destroyed || token !== this._loadToken) return;
-        this.analysis = rep;
-        this.analysisStatus = "";
-      } catch (err) {
-        if (!this.destroyed && token === this._loadToken) {
-          showToast(`Analysis failed: ${err.message}`, true);
-          this.analysisStatus = "";
+        for (const [i, check] of checks.entries()) {
+          if (!current() || this.analysisCancelled) break;
+          this.analysisStatus = `${i + 1}/${checks.length} · ${labels[check]}…`;
+          this._updateAnalysisPanelInPlace();
+          const report = await runOp({
+            mode: "analyze", scene_id: this.sceneId, check, refresh,
+            ...(check === "quick" ? {} : { file_ids: ids, offset_sec: offset }),
+          });
+          if (!current() || this.analysisCancelled) break;
+          this.analysis = report;
+          if (check === "align") {
+            const [a,b] = ids;
+            const direct = report.pairs?.[`${a}:${b}`]?.align;
+            const match = direct || report.pairs?.[`${b}:${a}`]?.align;
+            if (["medium", "high"].includes(match?.confidence) && !match.drift_or_cut_detected) {
+              offset = (direct ? 1 : -1) * match.offset_sec;
+            }
+          }
         }
+      } catch (err) {
+        if (current()) showToast(`Comparison failed: ${err.message}`, true);
       } finally {
-        if (!this.destroyed && token === this._loadToken) {
+        if (current()) {
           this.analysisBusy = false;
+          this.analysisStatus = this.analysisCancelled ? "Comparison stopped." : "";
           this._updateAnalysisPanelInPlace();
         }
       }
@@ -997,8 +1071,8 @@
             refresh: false,
             job_id: jobId,
           });
-          this._activeJobId = null;
           if (this.destroyed || token !== this._loadToken) return;
+          this._activeJobId = null;
           if (rep && rep.cancelled) {
             this.analysisCancelled = true;
             break;
@@ -1013,38 +1087,7 @@
         }
       } finally {
         if (!this.destroyed && token === this._loadToken) {
-          this.analysisBusy = false;
-          this._updateAnalysisPanelInPlace();
-        }
-      }
-    }
-
-    async _runPairAnalysis(check) {
-      if (this.analysisBusy || !this.sceneId || !this.leftId || !this.rightId) return;
-      const token = this._loadToken;
-      this.analysisBusy = true;
-      this.analysisCancelled = false;
-      this.analysisStatus = check === "align" ? "Sampling motion & aligning A/B…" : "Comparing audio tracks…";
-      this._updateAnalysisPanelInPlace();
-
-      try {
-        const rep = await runOp({
-          mode: "analyze",
-          scene_id: this.sceneId,
-          file_ids: [String(this.leftId), String(this.rightId)],
-          check,
-          offset_sec: this.offsetB,
-        });
-        if (this.destroyed || token !== this._loadToken) return;
-        this.analysis = rep;
-        this.analysisStatus = "";
-      } catch (err) {
-        if (!this.destroyed && token === this._loadToken) {
-          showToast(`${check} check failed: ${err.message}`, true);
-          this.analysisStatus = "";
-        }
-      } finally {
-        if (!this.destroyed && token === this._loadToken) {
+          this._activeJobId = null;
           this.analysisBusy = false;
           this._updateAnalysisPanelInPlace();
         }

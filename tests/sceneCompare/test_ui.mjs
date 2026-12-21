@@ -147,4 +147,52 @@ assert.equal(api.isAcceptedEntryValid(newEntry, modifiedFiles), false, "Modified
   assert.equal(mutations.length, 0, "Replaced file on disk must abort before any GraphQL mutation");
 }
 
+const cached = { "1:2": {
+  picture_samples: { metrics_a: {edge_energy: 4}, metrics_b: {edge_energy: 8} },
+  audio: { loudness_match_db_b: 5, track_count_a: 1, track_count_b: 2 },
+}};
+const swapped = api.activePair(cached, "2", "1");
+assert.equal(swapped.audio.loudness_match_db_b, -5);
+assert.equal(swapped.audio.track_count_a, 2);
+assert.equal(swapped.picture_samples.metrics_a.edge_energy, 8);
+assert.equal(api.activePair(cached, "1", "2").audio.loudness_match_db_b, 5);
+const manual = api.formatRecommendationSummary({
+  decision: "review_manually", reason_codes: ["confirmed_damage_present", "footage_not_compared"],
+  damaged_file_ids: ["1"],
+}, {});
+assert.equal(manual.tone, "damaged");
+assert.match(manual.detail, /Compare A.B/);
+assert.doesNotMatch(manual.detail, /footage_not_compared/);
+
+// Run the real controller with GraphQL intercepted before any Stash mutations.
+const calls = [];
+const controller = {
+  window: { PluginApi: {}, addEventListener() {} },
+  document: { addEventListener() {} },
+  fetch: async (_url, options) => {
+    const { variables: { args } } = JSON.parse(options.body);
+    calls.push(args);
+    return { ok: true, json: async () => ({ data: { runPluginOperation: {
+      pairs: { "1:2": { align: { confidence: "high", offset_sec: 0.25 } } },
+    } } }) };
+  },
+};
+vm.runInNewContext(src.slice(0, src.indexOf("  function SceneComparePage()")) +
+  "  globalThis.View = CompareView; })();", controller);
+controller.View.prototype.init = () => {};
+const view = new controller.View({ querySelector: () => null });
+Object.assign(view, { sceneId: "42", leftId: "2", rightId: "1", scene: { files: threeFiles } });
+await view._runComparison(false);
+assert.deepEqual(calls.map(c => c.check), ["quick", "align", "audio"]);
+assert.ok(calls.every(c => c.mode === "analyze"));
+assert.deepEqual(calls[2].file_ids, ["2", "1"]);
+assert.equal(calls[2].offset_sec, -0.25);
+assert.equal(view.analysisBusy, false);
+assert.match(view._analysisPanelInnerHtml(), /Compare A.B/);
+calls.length = 0;
+view._updateAnalysisPanelInPlace = () => { if (calls.length === 0) view.analysisCancelled = true; };
+await view._runComparison(true);
+assert.deepEqual(calls.map(c => c.check), ["quick"]);
+assert.equal(calls[0].refresh, true);
+
 console.log("All SceneCompare UI logic tests passed!");

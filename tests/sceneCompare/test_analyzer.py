@@ -66,23 +66,43 @@ class TestRecommendationEngine(unittest.TestCase):
             "20": files_ab["20"],
             "10": files_ab["10"],
         }
-        r1 = analyzer.recommend(files_ab)
-        r2 = analyzer.recommend(files_ba)
+        pairs = {"10:20": self._compared_pair()}
+        r1 = analyzer.recommend(files_ab, pairs)
+        r2 = analyzer.recommend(files_ba, pairs)
         self.assertEqual(r1["decision"], "prefer_file")
         self.assertEqual(r1["preferred_file_id"], "20")
         self.assertEqual(r1["preferred_file_id"], r2["preferred_file_id"])
         self.assertEqual(r1["decision"], r2["decision"])
         self.assertIn("confirmed_damage_avoided", r1["reason_codes"])
 
-    def test_three_file_damaged_picks_best_healthy_and_lists_untested_pairs(self):
+    def test_damage_requires_real_visual_comparison(self):
+        files = {"1": self._entry("1", finding="damaged"), "2": self._entry("2")}
+        for pair in ({}, {"audio": {"state": "done"}}, {"align": {"state": "done", "confidence": "high"}}):
+            rec = analyzer.recommend(files, {"1:2": pair})
+            self.assertEqual(rec["decision"], "review_manually")
+            self.assertIn(["1", "2"], rec["untested_pairs"])
+            self.assertIsNone(rec["preferred_file_id"])
+        pair = self._compared_pair()
+        pair["picture_samples"]["letterbox_differs"] = True
+        self.assertEqual(analyzer.recommend(files, {"1:2": pair})["decision"], "review_manually")
+
+    def test_no_healthy_survivor(self):
+        for finding in ("damaged", "suspect", "inconclusive"):
+            files = {"1": self._entry("1", finding="damaged"), "2": self._entry("2", finding=finding)}
+            rec = analyzer.recommend(files, {"1:2": self._compared_pair()})
+            self.assertEqual(rec["decision"], "review_manually")
+
+    def test_three_file_damage_requires_all_pairs_and_no_metadata_tiebreak(self):
         files = {
             "1": self._entry("1", w=640, h=480, finding="no_issue_detected"),
             "2": self._entry("2", w=800, h=600, finding="damaged"),
             "3": self._entry("3", w=800, h=600, finding="no_issue_detected"),
         }
         rec = analyzer.recommend(files, pairs_by_key={"1:3": {"align": {"state": "done", "confidence": "high"}}})
-        self.assertEqual(rec["decision"], "prefer_file")
-        self.assertEqual(rec["preferred_file_id"], "3")
+        self.assertEqual(rec["decision"], "review_manually")
+        self.assertIsNone(rec["preferred_file_id"])
+        pairs = {k: self._compared_pair() for k in ("1:2", "1:3", "2:3")}
+        self.assertIsNone(analyzer.recommend(files, pairs)["preferred_file_id"])
         self.assertIn(["1", "2"], rec["untested_pairs"])
         self.assertIn(["2", "3"], rec["untested_pairs"])
 
@@ -98,6 +118,7 @@ class TestRecommendationEngine(unittest.TestCase):
                 "letterbox_differs": False,
             },
         }
+        pair["audio"] = {"state": "done", "track_diff": False}
         pair.update(extra)
         return pair
 

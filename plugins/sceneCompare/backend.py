@@ -5,6 +5,7 @@ Preserves fast prepare/cleanup symlink handling and adds bounded, cached
 multi-phase analysis operations backed by analyzer.py.
 """
 
+from itertools import combinations
 import json
 import os
 import re
@@ -204,7 +205,7 @@ def AnalysisCache_for(cache_dir):
     return analyzer.AnalysisCache(cache_dir)
 
 
-def _load_cached_scene_report(scene_id, scene_files, cache, pair_keys=None):
+def _load_cached_scene_report(scene_files, cache):
     """Assemble whatever cached results exist for this scene's current file fingerprints."""
     files_report = {}
     fingerprints = {}
@@ -227,14 +228,8 @@ def _load_cached_scene_report(scene_id, scene_files, cache, pair_keys=None):
         files_report[fid] = entry
 
     pairs_report = {}
-    id_list = [str(f["id"]) for f in scene_files]
-    candidate_pairs = pair_keys or []
-    if not candidate_pairs:
-        for i in range(len(id_list)):
-            for j in range(i + 1, len(id_list)):
-                candidate_pairs.append((id_list[i], id_list[j]))
-
-    for a, b in candidate_pairs:
+    id_list = sorted(str(f["id"]) for f in scene_files)
+    for a, b in combinations(id_list, 2):
         fp_a = fingerprints.get(a)
         fp_b = fingerprints.get(b)
         if not fp_a or not fp_b:
@@ -342,6 +337,10 @@ def analyze_scene(server_conn, args, gql_fn=gql_query, cache=None):
         if len(target_ids) < 2:
             raise ValueError(f"check='{check}' requires two file_ids")
         id_a, id_b = target_ids[0], target_ids[1]
+        # Store pair evidence in one orientation across swaps and primary changes.
+        reverse = check != "picture" and id_a > id_b
+        if reverse:
+            id_a, id_b = id_b, id_a
         path_a = by_id[id_a].get("path") or ""
         path_b = by_id[id_b].get("path") or ""
         if not os.path.exists(path_a) or not os.path.exists(path_b):
@@ -382,10 +381,13 @@ def analyze_scene(server_conn, args, gql_fn=gql_query, cache=None):
 
         elif check == "audio":
             offset_sec = float(args.get("offset_sec") or 0.0)
+            if reverse:
+                offset_sec = -offset_sec
             au_key = analyzer.pair_fingerprint_key(fp_a, fp_b, "audio")
             _get_cached_or_run(
-                cache, au_key, refresh,
-                lambda: analyzer.compare_audio(path_a, path_b, probe_a, probe_b, offset_sec=offset_sec),
+                cache, au_key, refresh or (cache.get(au_key) or {}).get("offset_sec") != offset_sec,
+                lambda: dict(analyzer.compare_audio(path_a, path_b, probe_a, probe_b, offset_sec=offset_sec),
+                             offset_sec=offset_sec),
             )
 
         elif check == "picture":
@@ -401,15 +403,17 @@ def analyze_scene(server_conn, args, gql_fn=gql_query, cache=None):
         raise ValueError(f"Unknown analysis check: {check}")
 
     # Build full versioned report from cache + compute deterministic recommendation
-    pair_list = [(target_ids[0], target_ids[1])] if len(target_ids) >= 2 else None
-    files_report, pairs_report, fingerprints, missing = _load_cached_scene_report(
-        scene_id, scene_files, cache, pair_keys=pair_list
+    all_files_report, all_pairs_report, fingerprints, missing = _load_cached_scene_report(
+        scene_files, cache
     )
-    # Also include any other cached pairs among all scene files
-    all_files_report, all_pairs_report, _, _ = _load_cached_scene_report(scene_id, scene_files, cache)
-    all_pairs_report.update(pairs_report)
-
     rec = analyzer.recommend(all_files_report, all_pairs_report)
+    # In larger scenes keep a pair verdict separate from the scene-wide decision.
+    if len(all_files_report) > 2:
+        for key, pair in all_pairs_report.items():
+            a, b = key.split(":")
+            pair["recommendation"] = analyzer.recommend(
+                {a: all_files_report[a], b: all_files_report[b]}, {key: pair}
+            )
 
     out = {
         "version": analyzer.ANALYZER_VERSION,

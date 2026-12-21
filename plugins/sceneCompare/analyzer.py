@@ -20,7 +20,7 @@ import subprocess
 import tempfile
 import time
 
-ANALYZER_VERSION = "1.0.0"
+ANALYZER_VERSION = "1.1.0"
 
 # Low-resolution grayscale fingerprint dimensions (fast, deterministic, stdlib-only)
 FP_W = 32
@@ -1693,7 +1693,15 @@ def recommend(files_by_id, pairs_by_key=None):
             "evidence_links": [],
         }
 
-    # Check untested pairs for 3+ files
+    # A cached audio result alone says nothing about whether the footage matches.
+    def visually_compared(pair):
+        align = pair.get("align") or {}
+        return (align.get("state") == "done"
+                and align.get("confidence") in ("high", "medium")
+                and (pair.get("picture_samples") or {}).get("state") == "done")
+
+    incomplete_audio = False
+    crop_difference = False
     untested_pairs = []
     tested_pairs = []
     for i in range(len(file_ids)):
@@ -1704,8 +1712,13 @@ def recommend(files_by_id, pairs_by_key=None):
             pair = pairs_by_key.get(key_ab) or pairs_by_key.get(key_ba)
             if pair:
                 tested_pairs.append((a, b, pair, key_ab in pairs_by_key))
-            else:
+                picture = pair.get("picture_samples") or {}
+                if picture.get("aspect_ratio_differs") or picture.get("letterbox_differs"):
+                    crop_difference = True
+            if not pair or not visually_compared(pair):
                 untested_pairs.append([a, b])
+            if ((pair or {}).get("audio") or {}).get("state") != "done":
+                incomplete_audio = True
 
     # Assess completeness/health of each file
     health = {}
@@ -1752,7 +1765,7 @@ def recommend(files_by_id, pairs_by_key=None):
 
     damaged_ids = [fid for fid in file_ids if health[fid] == "damaged"]
     healthy_ids = [fid for fid in file_ids if health[fid] == "no_issue_detected"]
-    unchecked_ids = [fid for fid in file_ids if health[fid] in ("unchecked", "inconclusive", "missing_or_unreadable")]
+    unchecked_ids = [fid for fid in file_ids if health[fid] not in ("damaged", "no_issue_detected")]
 
     # Inspect pair alignment, unique content, and unique tracks
     uncertain_alignment = False
@@ -1794,8 +1807,17 @@ def recommend(files_by_id, pairs_by_key=None):
 
     # Rule 1 (HIGHEST PRIORITY): Unique footage, unique tracks, or uncertain alignment ALWAYS
     # require manual review — even if another file is damaged!
-    if uncertain_alignment or unique_content_warnings or unique_track_warnings:
+    if (uncertain_alignment or unique_content_warnings or unique_track_warnings
+            or unchecked_ids or crop_difference or (damaged_ids and (untested_pairs or not healthy_ids))):
         codes = []
+        if unchecked_ids:
+            codes.append("missing_integrity_data")
+        if crop_difference:
+            codes.append("crop_or_aspect_differs")
+        if damaged_ids and untested_pairs:
+            codes.append("footage_not_compared")
+        if damaged_ids and not healthy_ids:
+            codes.append("no_complete_copy")
         if damaged_ids:
             codes.append("confirmed_damage_present")
         if uncertain_alignment:
@@ -1815,37 +1837,19 @@ def recommend(files_by_id, pairs_by_key=None):
             "evidence_links": evidence_links,
         }
 
-    # Rule 2: Confirmed damage with at least one healthy alternative (and no unique-content conflicts)
-    if damaged_ids and healthy_ids:
-        def healthy_rank(fid):
-            e = files_by_id[fid]
-            v = ((e.get("probe") or {}).get("video_streams") or [{}])[0]
-            px = (v.get("width") or 0) * (v.get("height") or 0)
-            m = e.get("motion") or {}
-            rep = m.get("near_repeat_ratio")
-            rep_pen = -(rep if rep is not None else 0.0)
-            is_full = 1 if (e.get("full") or {}).get("finding") == "no_issue_detected" else 0
-            return (is_full, px, rep_pen, fid)
-
-        best_healthy = sorted(healthy_ids, key=healthy_rank, reverse=True)[0]
+    # An integrity scan proves decodability, not equivalence. Never break a
+    # tie between multiple survivors by pixel count or arbitrary file ID.
+    if incomplete_audio:
+        any_unverified_full = True
+        warnings.append({"code": "audio_unchecked"})
+    if damaged_ids:
+        single = len(healthy_ids) == 1
         return {
-            "decision": "prefer_file",
-            "provisional": any_unverified_full or len(tested_pairs) == 0,
-            "preferred_file_id": best_healthy,
+            "decision": "prefer_file" if single else "review_manually",
+            "provisional": any_unverified_full or not single,
+            "preferred_file_id": healthy_ids[0] if single else None,
             "damaged_file_ids": damaged_ids,
-            "reason_codes": ["confirmed_damage_avoided"],
-            "warnings": warnings,
-            "untested_pairs": untested_pairs,
-            "evidence_links": evidence_links,
-        }
-
-    # Missing integrity data -> Rule 1 review manually
-    if unchecked_ids:
-        return {
-            "decision": "review_manually",
-            "provisional": True,
-            "preferred_file_id": None,
-            "reason_codes": ["missing_integrity_data"],
+            "reason_codes": ["confirmed_damage_avoided" if single else "multiple_healthy_candidates"],
             "warnings": warnings,
             "untested_pairs": untested_pairs,
             "evidence_links": evidence_links,
@@ -1893,19 +1897,6 @@ def recommend(files_by_id, pairs_by_key=None):
                 "provisional": True,
                 "preferred_file_id": None,
                 "reason_codes": ["footage_not_compared"] + missing_comp,
-                "warnings": warnings,
-                "untested_pairs": untested_pairs,
-                "evidence_links": evidence_links,
-            }
-
-        # Crop / aspect ratio difference -> always manual review
-        if pic.get("aspect_ratio_differs") or pic.get("letterbox_differs"):
-            warnings.append({"code": "crop_or_aspect_differs", "pair": [a, b]})
-            return {
-                "decision": "review_manually",
-                "provisional": any_unverified_full,
-                "preferred_file_id": None,
-                "reason_codes": ["crop_or_aspect_differs"],
                 "warnings": warnings,
                 "untested_pairs": untested_pairs,
                 "evidence_links": evidence_links,
@@ -1977,13 +1968,13 @@ def recommend(files_by_id, pairs_by_key=None):
                 "evidence_links": evidence_links,
             }
 
-        if video_winner and audio_winner and video_winner != audio_winner:
+        if audio_winner and video_winner != audio_winner:
             warnings.append({"code": "audio_video_tradeoff", "video_winner": video_winner, "audio_winner": audio_winner})
             return {
                 "decision": "review_manually",
                 "provisional": any_unverified_full,
                 "preferred_file_id": None,
-                "reason_codes": ["conflicting_audio_video_winners"],
+                "reason_codes": ["conflicting_audio_video_winners" if video_winner else "audio_difference"],
                 "warnings": warnings,
                 "untested_pairs": untested_pairs,
                 "evidence_links": evidence_links,
