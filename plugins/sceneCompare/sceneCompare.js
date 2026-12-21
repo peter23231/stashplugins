@@ -195,6 +195,7 @@
       this.sceneId = null;
       this.scene = null;
       this.streams = {};
+      this.audioInfo = {};
       this.allScenes = [];
       this.acceptedMap = loadAcceptedMap();
       this.viewMode = "review"; // 'review' | 'accepted'
@@ -298,6 +299,7 @@
 
         this.scene = scene;
         this.streams = (prep && prep.streams) || {};
+        this.audioInfo = (prep && prep.audio_info) || {};
 
         const files = scene.files || [];
         if (files.length < 2) {
@@ -465,6 +467,14 @@
       const betterRes = pixels > otherPixels;
       const betterBr = (file.bit_rate || 0) > (otherFile?.bit_rate || 0);
       const betterFps = (file.frame_rate || 0) > (otherFile?.frame_rate || 0);
+      const aInfo = this.audioInfo[String(file.id)] || {};
+      const otherAInfo = otherFile ? this.audioInfo[String(otherFile.id)] || {} : {};
+      const betterAudioBr = (aInfo.bit_rate || 0) > (otherAInfo.bit_rate || 0);
+      const audioLabel = aInfo.bit_rate
+        ? `🔊 ${fmtBitrate(aInfo.bit_rate)}${aInfo.channels ? ` (${aInfo.channels}ch)` : ""}`
+        : aInfo.channels
+          ? `🔊 ${aInfo.channels}ch`
+          : null;
 
       const fileSelect =
         allFiles.length > 2
@@ -506,6 +516,7 @@
               <span class="sc-spec-pill ${betterRes ? "sc-spec-better" : ""}">${file.width || "?"}×${file.height || "?"}</span>
               <span class="sc-spec-pill">${escHtml((file.video_codec || "?").toUpperCase())} / ${escHtml((file.audio_codec || "?").toUpperCase())}</span>
               <span class="sc-spec-pill ${betterBr ? "sc-spec-better" : ""}">${fmtBitrate(file.bit_rate)}</span>
+              ${audioLabel ? `<span class="sc-spec-pill ${betterAudioBr ? "sc-spec-better" : ""}" title="Audio bitrate">${escHtml(audioLabel)}</span>` : ""}
               <span class="sc-spec-pill">${fmtBytes(file.size)}</span>
               <span class="sc-spec-pill">${fmtTime(file.duration)}</span>
               <span class="sc-spec-pill ${betterFps ? "sc-spec-better" : ""}">${file.frame_rate ? file.frame_rate.toFixed(1) + " fps" : "—"}</span>

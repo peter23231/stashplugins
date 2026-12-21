@@ -9,6 +9,7 @@ non-primary files with HTTP Range support.
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.request
@@ -78,6 +79,34 @@ def cleanup_links(scene_id=None, only_stale=False):
     return removed
 
 
+def probe_audio_info(fpath):
+    """Return primary audio stream bit_rate (int bps or None) and channels via ffprobe."""
+    try:
+        cmd = [
+            "ffprobe",
+            "-v", "quiet",
+            "-select_streams", "a:0",
+            "-show_entries", "stream=bit_rate,channels,sample_rate",
+            "-of", "json",
+            fpath,
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        if proc.returncode != 0:
+            return {}
+        streams = (json.loads(proc.stdout or "{}")).get("streams") or []
+        if not streams:
+            return {}
+        s = streams[0]
+        br = s.get("bit_rate")
+        return {
+            "bit_rate": int(br) if br and str(br).isdigit() else None,
+            "channels": s.get("channels"),
+            "sample_rate": int(s["sample_rate"]) if s.get("sample_rate") and str(s["sample_rate"]).isdigit() else None,
+        }
+    except Exception:
+        return {}
+
+
 def prepare_scene(server_conn, scene_id):
     if not scene_id:
         raise ValueError("scene_id is required")
@@ -106,6 +135,7 @@ def prepare_scene(server_conn, scene_id):
         raise ValueError(f"Scene {scene_id} not found")
 
     streams = {}
+    audio_info = {}
     missing = []
     ts = int(time.time())
 
@@ -126,8 +156,9 @@ def prepare_scene(server_conn, scene_id):
                 pass
         os.symlink(fpath, link_path)
         streams[fid] = f"/plugin/sceneCompare/assets/streams/{link_name}?t={ts}"
+        audio_info[fid] = probe_audio_info(fpath)
 
-    return {"streams": streams, "missing": missing}
+    return {"streams": streams, "audio_info": audio_info, "missing": missing}
 
 
 def main():
