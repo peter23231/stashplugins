@@ -465,14 +465,15 @@
       const otherPixels = (otherFile?.width || 0) * (otherFile?.height || 0);
 
       const betterRes = pixels > otherPixels;
-      const brVal = (b) => (!b ? 0 : b >= 1_000_000 ? Math.round(b / 10_000) : Math.round(b / 1000));
-      const betterBr = brVal(file.bit_rate) > brVal(otherFile?.bit_rate) && fmtBitrate(file.bit_rate) !== fmtBitrate(otherFile?.bit_rate);
+      const betterBr =
+        (file.bit_rate || 0) > (otherFile?.bit_rate || 0) &&
+        fmtBitrate(file.bit_rate) !== fmtBitrate(otherFile?.bit_rate);
       const betterFps =
         Math.round((file.frame_rate || 0) * 10) > Math.round((otherFile?.frame_rate || 0) * 10);
       const aInfo = this.audioInfo[String(file.id)] || {};
       const otherAInfo = otherFile ? this.audioInfo[String(otherFile.id)] || {} : {};
       const betterAudioBr =
-        brVal(aInfo.bit_rate) > brVal(otherAInfo.bit_rate) &&
+        (aInfo.bit_rate || 0) > (otherAInfo.bit_rate || 0) &&
         fmtBitrate(aInfo.bit_rate) !== fmtBitrate(otherAInfo.bit_rate);
       const audioLabel = aInfo.bit_rate
         ? `🔊 ${fmtBitrate(aInfo.bit_rate)}${aInfo.channels ? ` (${aInfo.channels}ch)` : ""}`
