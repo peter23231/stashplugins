@@ -8,6 +8,44 @@
   const PLUGIN_ID = "sceneCompare";
   const ROUTE_PATH = "/plugins/scene-compare";
   const BUTTON_ID = "sc-compare-trigger-btn";
+  const ACCEPTED_STORAGE_KEY = "stash_scene_compare_accepted_v1";
+  const VOLUME_STORAGE_KEY = "stash_scene_compare_volume_v1";
+
+  function loadAcceptedMap() {
+    try {
+      const raw = localStorage.getItem(ACCEPTED_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveAcceptedMap(map) {
+    try {
+      localStorage.setItem(ACCEPTED_STORAGE_KEY, JSON.stringify(map));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function loadSavedVolume() {
+    try {
+      const raw = localStorage.getItem(VOLUME_STORAGE_KEY);
+      if (raw === null) return 1;
+      const v = parseFloat(raw);
+      return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 1;
+    } catch {
+      return 1;
+    }
+  }
+
+  function saveVolume(vol) {
+    try {
+      localStorage.setItem(VOLUME_STORAGE_KEY, String(vol));
+    } catch {
+      // ignore
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // GraphQL Helpers
@@ -157,12 +195,15 @@
       this.sceneId = null;
       this.scene = null;
       this.streams = {};
-      this.queue = [];
+      this.allScenes = [];
+      this.acceptedMap = loadAcceptedMap();
+      this.viewMode = "review"; // 'review' | 'accepted'
       this.leftId = null;
       this.rightId = null;
       this.offsetB = 0;
       this.syncLocked = true;
       this.audioMode = "left";
+      this.volume = loadSavedVolume();
       this.playbackRate = 1;
       this.confirmDeleteSide = null;
       this.busy = false;
@@ -171,6 +212,7 @@
       this._driftTimer = null;
       this._programmaticSeekBoth = null;
       this._programmaticTogglePlay = null;
+      this._programmaticSetVolume = null;
       this._onKeyDown = this._onKeyDown.bind(this);
       this._onBeforeUnload = this._onBeforeUnload.bind(this);
 
@@ -180,18 +222,37 @@
       this.init();
     }
 
+    get reviewScenes() {
+      return this.allScenes.filter((s) => !this.acceptedMap[String(s.id)]);
+    }
+
+    get acceptedScenes() {
+      return this.allScenes.filter((s) => Boolean(this.acceptedMap[String(s.id)]));
+    }
+
+    get queue() {
+      return this.viewMode === "accepted" ? this.acceptedScenes : this.reviewScenes;
+    }
+
     async init() {
       this._renderLoading("Loading multi-file scenes…");
       try {
         const queueData = await fetchMultiFileScenes();
         if (this.destroyed) return;
-        this.queue = queueData?.scenes || [];
+        this.allScenes = queueData?.scenes || [];
 
         const requestedId = getQuerySceneId();
         if (requestedId) {
+          if (this.acceptedMap[String(requestedId)]) {
+            this.viewMode = "accepted";
+          }
           await this.loadScene(requestedId, false);
-        } else if (this.queue.length > 0) {
-          await this.loadScene(this.queue[0].id, false);
+        } else if (this.reviewScenes.length > 0) {
+          this.viewMode = "review";
+          await this.loadScene(this.reviewScenes[0].id, false);
+        } else if (this.acceptedScenes.length > 0) {
+          this.viewMode = "accepted";
+          await this.loadScene(this.acceptedScenes[0].id, false);
         } else {
           this._renderMessage("No scenes with multiple files found! Your library is clean.");
         }
@@ -227,7 +288,7 @@
         if (this.destroyed) return;
 
         if (queueData && queueData.scenes) {
-          this.queue = queueData.scenes;
+          this.allScenes = queueData.scenes;
         }
 
         if (!scene) {
@@ -287,37 +348,61 @@
 
     _headerHtml() {
       const title = this.scene?.title || (this.sceneId ? `Scene #${this.sceneId}` : "Scene Compare");
+      const activeQueue = this.queue;
       const prev = this._getAdjacentScene(-1);
       const next = this._getAdjacentScene(1);
+      const isAccepted = this.sceneId ? Boolean(this.acceptedMap[String(this.sceneId)]) : false;
+      const reviewCount = this.reviewScenes.length;
+      const acceptedCount = this.acceptedScenes.length;
 
-      const queueHtml = this.queue.length
+      const tabsHtml = `
+        <div class="sc-tab-group" role="tablist">
+          <button class="sc-tab-btn ${this.viewMode === "review" ? "sc-tab-active" : ""}" id="sc-tab-review" title="Multi-file scenes to review">
+            To Review (${reviewCount})
+          </button>
+          <button class="sc-tab-btn ${this.viewMode === "accepted" ? "sc-tab-active" : ""}" id="sc-tab-accepted" title="Accepted multi-file duplicates">
+            Accepted (${acceptedCount})
+          </button>
+        </div>
+      `;
+
+      const queueHtml = activeQueue.length
         ? `
           <div class="sc-queue-nav">
-            <button class="sc-btn" id="sc-prev-scene" ${prev ? "" : "disabled"} title="Previous multi-file scene">◀ Prev</button>
-            <select class="sc-select" id="sc-queue-select" title="Jump to multi-file scene">
-              ${this.queue
+            <button class="sc-btn" id="sc-prev-scene" ${prev ? "" : "disabled"} title="Previous scene">◀ Prev</button>
+            <select class="sc-select" id="sc-queue-select" title="Jump to scene">
+              ${activeQueue
                 .map(
                   (s, i) =>
                     `<option value="${escHtml(s.id)}" ${
                       String(s.id) === String(this.sceneId) ? "selected" : ""
-                    }>[${i + 1}/${this.queue.length}] #${escHtml(s.id)} — ${escHtml(
+                    }>[${i + 1}/${activeQueue.length}] #${escHtml(s.id)} — ${escHtml(
                       s.title || s.files?.[0]?.basename || "Untitled"
                     )} (${s.files?.length || "?"})</option>`
                 )
                 .join("")}
             </select>
-            <button class="sc-btn" id="sc-next-scene" ${next ? "" : "disabled"} title="Next multi-file scene">Next ▶</button>
+            <button class="sc-btn" id="sc-next-scene" ${next ? "" : "disabled"} title="Next scene">Next ▶</button>
           </div>
         `
         : "";
 
+      const acceptBtnHtml =
+        this.sceneId && (this.scene?.files?.length || 0) > 1
+          ? isAccepted
+            ? `<button class="sc-btn" id="sc-toggle-accept" title="Move back to To Review list">↩ Un-accept</button>`
+            : `<button class="sc-btn sc-btn-accept" id="sc-toggle-accept" title="Mark this multi-file scene as an accepted duplicate and hide it from To Review">✓ Accept Duplicate</button>`
+          : "";
+
       return `
         <div class="sc-header">
           <div class="sc-header-left">
+            ${tabsHtml}
             <span class="sc-title" title="${escHtml(title)}">${escHtml(title)}</span>
             ${queueHtml}
           </div>
           <div class="sc-header-right">
+            ${acceptBtnHtml}
             ${
               this.sceneId
                 ? `<a class="sc-btn" href="/scenes/${escHtml(this.sceneId)}">Open Scene Page</a>`
@@ -480,6 +565,11 @@
               <button class="sc-btn ${this.audioMode === "left" ? "sc-btn-primary" : ""}" data-audio="left">Left (A)</button>
               <button class="sc-btn ${this.audioMode === "right" ? "sc-btn-primary" : ""}" data-audio="right">Right (B)</button>
               <button class="sc-btn ${this.audioMode === "mute" ? "sc-btn-primary" : ""}" data-audio="mute">Mute</button>
+              <span class="sc-volume-wrap" title="Synced volume for both videos">
+                <span class="sc-control-label">🔊</span>
+                <input type="range" class="sc-volume-slider" id="sc-volume" min="0" max="1" step="0.02" value="${this.volume}" />
+                <span class="sc-volume-pct" id="sc-volume-pct">${Math.round(this.volume * 100)}%</span>
+              </span>
             </div>
 
             <div class="sc-control-group">
@@ -504,6 +594,40 @@
     }
 
     _bindHeaderEvents() {
+      this.el.querySelector("#sc-tab-review")?.addEventListener("click", () => {
+        if (this.viewMode === "review") return;
+        this.viewMode = "review";
+        if (this.reviewScenes.length > 0) {
+          this.loadScene(this.reviewScenes[0].id, false);
+        } else {
+          this._stopDriftTimer();
+          this._releaseVideos();
+          this.sceneId = null;
+          this.scene = null;
+          setQuerySceneId(null);
+          this._renderMessage("All multi-file scenes have been reviewed or accepted!");
+        }
+      });
+
+      this.el.querySelector("#sc-tab-accepted")?.addEventListener("click", () => {
+        if (this.viewMode === "accepted") return;
+        this.viewMode = "accepted";
+        if (this.acceptedScenes.length > 0) {
+          this.loadScene(this.acceptedScenes[0].id, false);
+        } else {
+          this._stopDriftTimer();
+          this._releaseVideos();
+          this.sceneId = null;
+          this.scene = null;
+          setQuerySceneId(null);
+          this._renderMessage("No accepted duplicate scenes yet.");
+        }
+      });
+
+      this.el.querySelector("#sc-toggle-accept")?.addEventListener("click", () => {
+        this._toggleAcceptCurrent();
+      });
+
       this.el.querySelector("#sc-prev-scene")?.addEventListener("click", () => {
         const prev = this._getAdjacentScene(-1);
         if (prev) this.loadScene(prev.id, false);
@@ -515,6 +639,47 @@
       this.el.querySelector("#sc-queue-select")?.addEventListener("change", (e) => {
         this.loadScene(e.target.value, false);
       });
+    }
+
+    async _toggleAcceptCurrent() {
+      if (!this.sceneId) return;
+      const id = String(this.sceneId);
+      const currentQueue = this.queue;
+      const currentIdx = currentQueue.findIndex((s) => String(s.id) === id);
+      const nextCandidateId = currentIdx >= 0 ? currentQueue[currentIdx + 1]?.id : null;
+      const prevCandidateId = currentIdx > 0 ? currentQueue[currentIdx - 1]?.id : null;
+
+      const wasAccepted = Boolean(this.acceptedMap[id]);
+      if (wasAccepted) {
+        delete this.acceptedMap[id];
+        showToast(`Moved Scene #${id} back to To Review`);
+      } else {
+        this.acceptedMap[id] = { acceptedAt: Date.now() };
+        showToast(`Marked Scene #${id} as accepted duplicate`);
+      }
+      saveAcceptedMap(this.acceptedMap);
+
+      const updatedQueue = this.queue;
+      if (!updatedQueue.length) {
+        this._stopDriftTimer();
+        this._releaseVideos();
+        this.sceneId = null;
+        this.scene = null;
+        setQuerySceneId(null);
+        this._renderMessage(
+          this.viewMode === "review"
+            ? "All multi-file scenes have been reviewed or accepted!"
+            : "No accepted duplicate scenes remaining."
+        );
+        return;
+      }
+
+      const pick =
+        (nextCandidateId && updatedQueue.find((s) => String(s.id) === String(nextCandidateId))) ||
+        (prevCandidateId && updatedQueue.find((s) => String(s.id) === String(prevCandidateId))) ||
+        updatedQueue[Math.min(Math.max(currentIdx, 0), updatedQueue.length - 1)];
+
+      await this.loadScene(pick.id, false);
     }
 
     _bindPaneEvents() {
@@ -595,8 +760,8 @@
 
       // Per-video echo suppression so native controls on EITHER video never drop user input
       const echo = {
-        A: { seekTarget: null, seekAt: 0, playAt: 0, pauseAt: 0, rate: null, rateAt: 0 },
-        B: { seekTarget: null, seekAt: 0, playAt: 0, pauseAt: 0, rate: null, rateAt: 0 },
+        A: { seekTarget: null, seekAt: 0, playAt: 0, pauseAt: 0, rate: null, rateAt: 0, vol: null, volAt: 0 },
+        B: { seekTarget: null, seekAt: 0, playAt: 0, pauseAt: 0, rate: null, rateAt: 0, vol: null, volAt: 0 },
       };
       const pendingSeek = { A: null, B: null };
 
@@ -733,6 +898,52 @@
 
       vA.addEventListener("ratechange", () => syncRate(vA, "A", vB, "B"));
       vB.addEventListener("ratechange", () => syncRate(vB, "B", vA, "A"));
+
+      const updateVolumeUi = (vol) => {
+        const slider = this.el.querySelector("#sc-volume");
+        const pct = this.el.querySelector("#sc-volume-pct");
+        if (slider) slider.value = String(vol);
+        if (pct) pct.textContent = `${Math.round(vol * 100)}%`;
+      };
+
+      const syncVolume = (srcVideo, srcKey, dstVideo, dstKey) => {
+        const now = performance.now();
+        if (echo[srcKey].vol !== null && Math.abs(echo[srcKey].vol - srcVideo.volume) < 0.005 && now - echo[srcKey].volAt < 500) {
+          return;
+        }
+        this.volume = srcVideo.volume;
+        saveVolume(this.volume);
+        updateVolumeUi(this.volume);
+        if (Math.abs(dstVideo.volume - srcVideo.volume) >= 0.005) {
+          echo[dstKey].vol = srcVideo.volume;
+          echo[dstKey].volAt = now;
+          dstVideo.volume = srcVideo.volume;
+        }
+      };
+
+      vA.addEventListener("volumechange", () => syncVolume(vA, "A", vB, "B"));
+      vB.addEventListener("volumechange", () => syncVolume(vB, "B", vA, "A"));
+
+      this._programmaticSetVolume = (vol) => {
+        const clamped = Math.max(0, Math.min(1, vol));
+        this.volume = clamped;
+        saveVolume(clamped);
+        updateVolumeUi(clamped);
+        const now = performance.now();
+        echo.A.vol = clamped;
+        echo.A.volAt = now;
+        echo.B.vol = clamped;
+        echo.B.volAt = now;
+        vA.volume = clamped;
+        vB.volume = clamped;
+      };
+
+      echo.A.vol = this.volume;
+      echo.A.volAt = performance.now();
+      echo.B.vol = this.volume;
+      echo.B.volAt = performance.now();
+      vA.volume = this.volume;
+      vB.volume = this.volume;
 
       this._programmaticSeekBoth = (targetA) => {
         programmaticSeek(vA, "A", targetA);
@@ -871,6 +1082,11 @@
         });
       });
 
+      this.el.querySelector("#sc-volume")?.addEventListener("input", (e) => {
+        const vol = parseFloat(e.target.value);
+        if (this._programmaticSetVolume) this._programmaticSetVolume(vol);
+      });
+
       this.el.querySelectorAll("[data-offset]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const val = btn.dataset.offset;
@@ -953,20 +1169,26 @@
         const queueData = await fetchMultiFileScenes().catch(() => null);
         if (this.destroyed) return;
         if (queueData && queueData.scenes) {
-          this.queue = queueData.scenes;
+          this.allScenes = queueData.scenes;
         } else {
-          this.queue = this.queue.filter((s) => String(s.id) !== String(this.sceneId));
+          this.allScenes = this.allScenes.filter((s) => String(s.id) !== String(this.sceneId));
         }
 
-        if (!this.queue.length) {
-          this._renderDone("All multi-file scenes have been cleaned up!");
+        if (this.acceptedMap[String(this.sceneId)]) {
+          delete this.acceptedMap[String(this.sceneId)];
+          saveAcceptedMap(this.acceptedMap);
+        }
+
+        const activeQueue = this.queue;
+        if (!activeQueue.length) {
+          this._renderDone("All multi-file scenes in this list have been cleaned up!");
           return;
         }
 
         const pick =
-          (nextCandidateId && this.queue.find((s) => String(s.id) === String(nextCandidateId))) ||
-          (prevCandidateId && this.queue.find((s) => String(s.id) === String(prevCandidateId))) ||
-          this.queue[Math.min(Math.max(currentIdx, 0), this.queue.length - 1)];
+          (nextCandidateId && activeQueue.find((s) => String(s.id) === String(nextCandidateId))) ||
+          (prevCandidateId && activeQueue.find((s) => String(s.id) === String(prevCandidateId))) ||
+          activeQueue[Math.min(Math.max(currentIdx, 0), activeQueue.length - 1)];
 
         await this.loadScene(pick.id, false);
       } catch (err) {
