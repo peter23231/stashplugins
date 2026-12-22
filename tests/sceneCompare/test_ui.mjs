@@ -161,7 +161,7 @@ const manual = api.formatRecommendationSummary({
   damaged_file_ids: ["1"],
 }, {});
 assert.equal(manual.tone, "damaged");
-assert.match(manual.detail, /Compare A.B/);
+assert.match(manual.detail, /visual comparisons/);
 assert.doesNotMatch(manual.detail, /footage_not_compared/);
 
 // Run the real controller with GraphQL intercepted before any Stash mutations.
@@ -183,12 +183,13 @@ controller.View.prototype.init = () => {};
 const view = new controller.View({ querySelector: () => null });
 Object.assign(view, { sceneId: "42", leftId: "2", rightId: "1", scene: { files: threeFiles } });
 await view._runComparison(false);
-assert.deepEqual(calls.map(c => c.check), ["quick", "align", "audio"]);
+assert.deepEqual(calls.filter(c => c.check === "full").map(c => c.file_ids[0]), ["1","2","3"]);
+assert.deepEqual(calls.filter(c => c.check === "align").map(c => c.file_ids.join(":")), ["1:2","1:3","2:3"]);
+assert.equal(calls.filter(c => c.check === "audio").length, 3);
 assert.ok(calls.every(c => c.mode === "analyze"));
-assert.deepEqual(calls[2].file_ids, ["2", "1"]);
-assert.equal(calls[2].offset_sec, -0.25);
+assert.equal(calls.find(c => c.check === "audio").offset_sec, 0.25);
 assert.equal(view.analysisBusy, false);
-assert.match(view._analysisPanelInnerHtml(), /Compare A.B/);
+assert.match(view._analysisPanelInnerHtml(), /Analyze all/);
 // Copies can have identical basenames. Position must always follow the ID.
 const same = { "1": { basename: "clip.mp4" }, "2": { basename: "clip.mp4" } };
 const pick = { decision: "prefer_file", preferred_file_id: "1" };
@@ -225,5 +226,35 @@ view._updateAnalysisPanelInPlace = () => { if (calls.length === 0) view.analysis
 await view._runComparison(true);
 assert.deepEqual(calls.map(c => c.check), ["quick"]);
 assert.equal(calls[0].refresh, true);
+
+// The analysis queue includes hidden files and survives a failed request.
+calls.length = 0;
+view._updateAnalysisPanelInPlace = () => {};
+view.scene.files = ["1","2","3","4","5"].map(id => ({id, basename: "same.mp4"}));
+view.playerIds = ["1","2","3","4"];
+view.analysis = null;
+const request = controller.fetch;
+controller.fetch = async (...args) => {
+  const resp = await request(...args);
+  if (calls.length === 2) throw new Error("Simulated disconnect");
+  return resp;
+};
+await view._runComparison(false);
+assert.equal(calls.filter(c => c.check === "align").length, 10);
+assert.equal(calls.filter(c => c.check === "audio").length, 10);
+assert.equal(calls.filter(c => c.check === "full").length, 5);
+assert.equal(calls.at(-1).file_ids[0], "5");
+assert.match(view.analysisStatus, /Incomplete/);
+view._assignPane("fourth","2");
+assert.equal(view.rightId, "4");
+assert.equal(view.playerIds[3], "2");
+assert.match(api.formatRecommendationSummary(pick, same, "3","4","2","1").headline, /Player D/);
+view.probes = {"1": {dates: {birth_time: 1672617600, modified_time: 1704153600}}};
+assert.match(view._analysisPanelInnerHtml(), /Created · [^<]*2023/);
+assert.match(view._analysisPanelInnerHtml(), /Modified · [^<]*2024/);
+assert.match(view._analysisPanelInnerHtml(), /Created · Unavailable/);
+
+view.scene.files = view.scene.files.slice(0, 4);
+assert.equal(view._analysisPanelInnerHtml().match(/data-pair-a=/g).length, 6);
 
 console.log("All SceneCompare UI logic tests passed!");

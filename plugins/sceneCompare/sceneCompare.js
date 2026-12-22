@@ -84,7 +84,7 @@
     unique_tracks_detected: "Audio tracks or languages differ.",
     uncertain_alignment: "The footage could not be matched reliably. Check for different edits.",
     missing_integrity_data: "A file is unavailable, unchecked or has an inconclusive integrity result.",
-    footage_not_compared: "Select each unchecked pair and run Compare A/B.",
+    footage_not_compared: "Some visual comparisons are pending or inconclusive.",
     crop_or_aspect_differs: "Framing differs. Check the image edges.",
     multiple_healthy_candidates: "Several copies passed integrity checks. Compare their details below.",
     conflicting_video_tradeoff: "The clearer picture and smoother motion are in different files.",
@@ -95,19 +95,40 @@
     higher_resolution_with_measured_detail: "Higher resolution with more measured edge detail.",
   };
 
-  function filePosition(id, leftId, rightId) {
+  const sides = ["left", "right", "third", "fourth"];
+  const letter = side => "ABCD"[sides.indexOf(side)];
+
+  function fileDates(dates) {
+    const format = value => {
+      if (!value) return "Unavailable";
+      const date = new Date(typeof value === "number" ? value * 1000 : value);
+      return Number.isNaN(date.getTime()) ? "Unavailable" : date.toLocaleDateString(undefined, {
+        year: "numeric", month: "short", day: "numeric",
+      });
+    };
+    const lines = ["Created · " + format(dates?.birth_time)];
+    if (dates?.media_created) lines.push("Media created · " + format(dates.media_created));
+    if (dates?.modified_time) lines.push("Modified · " + format(dates.modified_time));
+    return lines.map(escHtml).join("<br>");
+  }
+
+  function filePosition(id, leftId, rightId, ...others) {
+    if (others.length) {
+      const index = [leftId, rightId, ...others].map(String).indexOf(String(id));
+      return index < 0 ? `File #${id}` : `Player ${"ABCD"[index]}`;
+    }
     const stacked = globalThis.matchMedia?.("(max-width: 900px)").matches;
     if (String(id) === String(leftId)) return stacked ? "A · Top" : "A · Left";
     if (String(id) === String(rightId)) return stacked ? "B · Bottom" : "B · Right";
     return `File #${id}`;
   }
 
-  function formatRecommendationSummary(rec, filesById, leftId, rightId) {
+  function formatRecommendationSummary(rec, filesById, ...ids) {
     if (!rec) return {
       tone: "neutral", headline: "Choose two files to compare",
-      detail: "Compare A/B checks each file’s integrity and samples picture, motion and sound for the selected pair.",
+      detail: "Every file is checked and every pair is compared.",
     };
-    const name = (id) => [filePosition(id, leftId, rightId), filesById[String(id)]?.basename].filter(Boolean).join(" — ");
+    const name = (id) => [filePosition(id, ...ids), filesById[String(id)]?.basename].filter(Boolean).join(" — ");
     const detail = (rec.reason_codes || []).map(code => reasons[code]).filter(Boolean);
     const pending = rec.untested_pairs || [];
     if (pending.length && !rec.reason_codes?.includes("footage_not_compared")) {
@@ -447,6 +468,10 @@
       this.allScenes = [];
       this.acceptedMap = loadAcceptedMap();
       this.viewMode = "review";
+      this.playerIds = [];
+      this.probes = {};
+      this.offsets = {};
+      this.offsetSide = "right";
       this.leftId = null;
       this.rightId = null;
       this.offsetB = 0;
@@ -480,7 +505,7 @@
       this.onLayoutChange = () => {
         if (!this.el.querySelector("#sc-analysis-panel")) return;
         for (const slot of this.el.querySelectorAll("[data-player-position]")) {
-          slot.textContent = filePosition(slot.dataset.playerPosition, this.leftId, this.rightId);
+          slot.textContent = filePosition(slot.dataset.playerPosition, ...this.playerIds);
         }
         this._updateAnalysisPanelInPlace();
         if (this.confirmDeleteSide) this._renderConfirmBars();
@@ -592,6 +617,7 @@
 
         this.scene = scene;
         this.streams = (prep && prep.streams) || {};
+        this.probes = prep?.probes || {};
         this.audioInfo = (prep && prep.audio_info) || {};
         this.fingerprints = (prep && prep.fingerprints) || {};
         this.missingIds = (prep && prep.missing) || [];
@@ -603,18 +629,22 @@
           return;
         }
 
-        this.leftId = String(files[0].id);
-        this.rightId = String(files[1].id);
+        this.playerIds = files.slice(0, 4).map(f => String(f.id));
+        this.offsets = {};
+        this.offsetSide = "right";
+        this.audioMode = "left";
         this._render();
-
-        // Load any already-cached analysis for this scene without running heavy decodes
-        runOp({ mode: "analyze", scene_id: this.sceneId, check: "recommend" })
-          .then((rep) => {
-            if (this.destroyed || token !== this._loadToken || this.analysisBusy || this.analysis) return;
-            this.analysis = rep;
-            this._updateAnalysisPanelInPlace();
-          })
-          .catch(() => {});
+        // Cache misses are queued serially. No analysis step depends on which panes are visible.
+        try {
+          const rep = await runOp({ mode: "analyze", scene_id: this.sceneId, check: "recommend" });
+          if (this.destroyed || token !== this._loadToken || this.analysisBusy || this.analysis) return;
+          this.analysis = rep;
+          this._updateAnalysisPanelInPlace();
+        } catch {
+          // Still try the independent checks when cache loading failed.
+        }
+        if (!this.destroyed && token === this._loadToken && this.binaries.ffmpeg && this.binaries.ffprobe)
+          await this._runComparison(false);
       } catch (err) {
         if (!this.destroyed && token === this._loadToken) {
           this._renderMessage(`Failed to load scene: ${err.message}`);
@@ -626,6 +656,20 @@
       return (this.scene?.files || []).find((f) => String(f.id) === String(id)) || null;
     }
 
+    get leftId() { return this.playerIds[0]; }
+    set leftId(id) { this.playerIds[0] = id; }
+    get rightId() { return this.playerIds[1]; }
+    set rightId(id) { this.playerIds[1] = id; }
+    get offsetB() { return this.offsets.right || 0; }
+    set offsetB(value) { this.offsets.right = value; }
+
+    _players() {
+      return this.playerIds.map((id, i) => ({
+        id, side: sides[i], video: this.el.querySelector(`#sc-video-${sides[i]}`),
+        offset: this.offsets[sides[i]] || 0,
+      })).filter(p => p.video);
+    }
+
     _getVideos() {
       return {
         vA: this.el.querySelector("#sc-video-left"),
@@ -634,8 +678,10 @@
     }
 
     _releaseVideos() {
-      const { vA, vB } = this._getVideos();
-      [vA, vB].forEach((v) => {
+      this.syncAbort?.abort();
+      this._stopDriftTimer();
+      this._stopLoopTimer();
+      this._players().forEach(({ video: v }) => {
         if (v) {
           v.pause();
           v.removeAttribute("src");
@@ -660,6 +706,16 @@
 
     _getActivePairReport() {
       return activePair(this.analysis?.pairs, this.leftId, this.rightId);
+    }
+
+    _measuredOffsets() {
+      const pairs = this.analysis?.pairs || {};
+      return this.playerIds.slice(1).flatMap((id,i) => {
+        const direct = pairs[this.leftId + ":" + id]?.align;
+        const match = direct || pairs[id + ":" + this.leftId]?.align;
+        return Number.isFinite(match?.offset_sec) && ["medium","high"].includes(match.confidence) && !match.drift_or_cut_detected
+          ? [[sides[i+1], direct ? match.offset_sec : -match.offset_sec]] : [];
+      });
     }
 
     _getActivePairOffset() {
@@ -731,6 +787,9 @@
             ${queueHtml}
           </div>
           <div class="sc-header-right">
+            ${withAnalysis && this.scene.files.length > 2 ? `<select class="sc-select" id="sc-layout" aria-label="Visible players">
+              ${[2,3,4].filter(n => n <= this.scene.files.length).map(n => `<option value="${n}" ${n === this.playerIds.length ? "selected" : ""}>${n} players</option>`).join("")}
+            </select>` : ""}
             ${withAnalysis ? `<button type="button" class="sc-btn" id="sc-toggle-analysis" aria-controls="sc-analysis-panel" aria-expanded="${this.analysisExpanded}">${this.analysisExpanded ? "Hide analysis" : "Show analysis"}</button>` : ""}
             ${acceptBtnHtml}
             ${
@@ -776,7 +835,10 @@
       const filesById = Object.fromEntries(files.map((f) => [String(f.id), f]));
       const repFiles = this.analysis?.files || {};
       const rec = this.analysis?.recommendation || null;
-      const summary = formatRecommendationSummary(rec, filesById, this.leftId, this.rightId);
+      const verified = files.filter(f => repFiles[f.id]?.full?.state === "done").length;
+      const pairCount = files.length * (files.length - 1) / 2;
+      const matched = Object.values(this.analysis?.pairs || {}).filter(p => p.align?.state === "done" && p.picture_samples?.state === "done").length;
+      const summary = formatRecommendationSummary(rec, filesById, ...this.playerIds);
       const pairAlign = this._getActivePairOffset();
       const pairRep = this._getActivePairReport();
       const noFfmpeg = !this.binaries?.ffmpeg || !this.binaries?.ffprobe;
@@ -802,10 +864,8 @@
         })
         .join("");
 
-      const applySyncBtn =
-        pairAlign && pairAlign.align?.confidence !== "none"
-          ? `<button class="sc-btn sc-btn-sm sc-btn-primary" id="sc-apply-sync" title="Apply measured offset (${fmtOffset(pairAlign.offset)}, confidence: ${pairAlign.align.confidence})">Apply Sync (${fmtOffset(pairAlign.offset)} · ${escHtml(pairAlign.align.confidence)})</button>`
-          : "";
+      const applySyncBtn = this._measuredOffsets().length
+        ? '<button class="sc-btn sc-btn-sm sc-btn-primary" id="sc-apply-sync">Sync matched players to A</button>' : "";
 
       const displayFiles = this.tableSorted
         ? files.slice().sort((a, b) => ((b.width || 0) * (b.height || 0)) - ((a.width || 0) * (a.height || 0)))
@@ -850,16 +910,16 @@
           const audText = `${(f.audio_codec || "?").toUpperCase()}${aInfo.bit_rate ? " · " + fmtBitrate(aInfo.bit_rate) : ""}${aInfo.channels ? ` (${aInfo.channels}ch)` : ""}`;
 
           return `
-            <tr class="${isDamaged ? "sc-row-damaged" : isA || isB ? "sc-row-active" : ""}">
+            <tr class="${isDamaged ? "sc-row-damaged" : this.playerIds.includes(fid) ? "sc-row-active" : ""}">
               <td>
-                <button class="sc-btn sc-btn-sm ${isA ? "sc-btn-primary" : ""}" data-assign="left" data-fid="${escHtml(fid)}">A</button>
-                <button class="sc-btn sc-btn-sm ${isB ? "sc-btn-primary" : ""}" data-assign="right" data-fid="${escHtml(fid)}">B</button>
+                ${this.playerIds.map((id,i) => `<button class="sc-btn sc-btn-sm ${id === fid ? "sc-btn-primary" : ""}" data-assign="${sides[i]}" data-fid="${escHtml(fid)}">${letter(sides[i])}</button>`).join("")}
               </td>
               <td title="${escHtml(f.path)}">
                 ${isPrimary ? `<span class="sc-badge sc-badge-primary">Primary</span> ` : ""}
                 ${this._preferenceBadge(fid)}
                 <strong>${escHtml(f.basename)}</strong> <small>#${escHtml(fid)}</small>
               </td>
+              <td>${fileDates(this.probes[fid]?.dates)}</td>
               <td>${escHtml(covText)}
                 ${missingTail > 1 ? `<strong class="sc-metric">Possible gap · ${fmtTime(missingTail)}</strong>` : ""}
               </td>
@@ -879,14 +939,27 @@
 
       const pic = pairRep?.picture_samples;
       const pairSummary = pairRep?.recommendation
-        ? formatRecommendationSummary(pairRep.recommendation, filesById, this.leftId, this.rightId) : null;
+        ? formatRecommendationSummary(pairRep.recommendation, filesById, ...this.playerIds) : null;
       const pairStats = [
         pairAlign ? `Sync ${fmtOffset(pairAlign.offset)} · ${pairAlign.align.confidence} confidence` : null,
         pic?.state === "done" ? `${pic.sample_count} picture samples` : null,
         pairRep?.audio?.state === "done" ? `Audio tracks ${pairRep.audio.track_count_a} / ${pairRep.audio.track_count_b}` : null,
       ].filter(Boolean);
-      const pending = (rec?.untested_pairs || []).map(([a,b]) =>
-        `<button class="sc-btn sc-btn-sm" data-pair-a="${escHtml(a)}" data-pair-b="${escHtml(b)}">Select #${escHtml(a)} ${escHtml(filesById[a]?.basename)} ↔ #${escHtml(b)} ${escHtml(filesById[b]?.basename)}</button>`
+      const pairLabel = id => {
+        const slot = this.playerIds.indexOf(id);
+        return slot < 0 ? "#" + id : "ABCD"[slot];
+      };
+      const pairRows = files.length <= 2 ? "" : files.flatMap((f, i) =>
+        files.slice(i + 1).map(g => {
+          const a = String(f.id), b = String(g.id);
+          const result = activePair(this.analysis?.pairs, a, b)?.recommendation;
+          const verdict = result && formatRecommendationSummary(result, filesById, ...this.playerIds);
+          return `<div>
+            <button class="sc-btn sc-btn-sm" data-pair-a="${escHtml(a)}" data-pair-b="${escHtml(b)}"
+              title="Show in A/B · ${escHtml(f.basename)} ↔ ${escHtml(g.basename)}">${escHtml(pairLabel(a))} ↔ ${escHtml(pairLabel(b))}</button>
+            ${escHtml(verdict?.headline || "No result yet")}
+          </div>`;
+        })
       ).join("");
       const detailsHtml = this.showDetails
         ? `<div class="sc-summary-details">
@@ -903,19 +976,21 @@
       return `
         <div class="sc-analysis-toolbar">
           <div class="sc-analysis-actions">
-            <button class="sc-btn sc-btn-sm sc-btn-primary" id="sc-compare" ${this.analysisBusy || noFfmpeg ? "disabled" : ""}>Compare A/B</button>
+            <button class="sc-btn sc-btn-sm sc-btn-primary" id="sc-compare" ${this.analysisBusy || noFfmpeg ? "disabled" : ""}>Analyze all</button>
             <button class="sc-btn sc-btn-sm" id="sc-run-quick" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Decode start/middle/end windows on all files">Quick Check</button>
             <button class="sc-btn sc-btn-sm" id="sc-run-full" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Decode entire files to EOF (1 file at a time)">Verify Full</button>
-            <button class="sc-btn sc-btn-sm" id="sc-run-motion" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Sample motion, VFR, and align A/B">Motion &amp; Sync</button>
+            <button class="sc-btn sc-btn-sm" id="sc-run-motion" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Analyze motion and alignment across every pair">Motion &amp; Sync</button>
             <button class="sc-btn sc-btn-sm" id="sc-run-audio" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Compare audio tracks, loudness, and bandwidth">Audio Check</button>
-            <button class="sc-btn sc-btn-sm" id="sc-run-picture" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Inspect aligned frame at current time">Inspect Frame</button>
+            <button class="sc-btn sc-btn-sm" id="sc-run-picture" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Inspect aligned frame at current time">Inspect A/B</button>
             <button class="sc-btn sc-btn-sm" id="sc-swap-ab" title="Swap A and B panes (negates offset)">⇄ Swap A/B</button>
             <button class="sc-btn sc-btn-sm" id="sc-sort-table" title="Sort table by resolution">${this.tableSorted ? "Order: Res" : "Sort by Res"}</button>
             <button class="sc-btn sc-btn-sm" id="sc-toggle-details">${this.showDetails ? "Hide Details" : "Details"}</button>
-            <button class="sc-btn sc-btn-sm" id="sc-run-refresh" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Re-run integrity and selected pair checks without cached samples">↻ Recompare</button>
+            <button class="sc-btn sc-btn-sm" id="sc-run-refresh" ${this.analysisBusy || noFfmpeg ? "disabled" : ""} title="Repeat all file and pair checks">↻ Recompare</button>
             ${applySyncBtn}
           </div>
-          <div class="sc-analysis-status">
+          <div class="sc-analysis-status" role="status">
+            <span>${verified}/${files.length} full checks · ${matched}/${pairCount} visual comparisons</span>
+            ${this.missingIds.length ? `<span>Unavailable · ${this.missingIds.map(id => "#" + escHtml(id)).join(", ")}</span>` : ""}
             ${noFfmpeg ? `<span style="color:#ffd8a8;">FFmpeg unavailable — manual playback only</span>` : ""}
             ${this.analysisStatus ? `<span>${escHtml(this.analysisStatus)}</span>` : ""}
             ${this.analysisBusy ? `<button class="sc-btn sc-btn-sm sc-btn-danger" id="sc-cancel-analysis">Cancel</button>` : ""}
@@ -927,16 +1002,16 @@
             <span>${escHtml(summary.detail)}</span>
             ${pairSummary ? `<div class="sc-pair-verdict"><strong>Selected pair only · ${escHtml(pairSummary.headline)}</strong> ${escHtml(pairSummary.detail)}</div>` : ""}
             ${pairStats.length ? `<small>Selected A/B · ${escHtml(pairStats.join(" · "))}</small>` : ""}
-            ${pending ? `<details><summary>Unchecked pairs (${rec.untested_pairs.length})</summary>${pending}</details>` : ""}
+            ${pairRows ? `<details class="sc-pairs"><summary>All pair results (${pairCount})</summary>${pairRows}</details>` : ""}
           </div>
           <div class="sc-rec-links">${evidenceBtns}</div>
         </div>
         <table class="sc-summary-table">
           <thead>
             <tr>
-              <th>Pair</th>
+              <th>Players</th>
               <th>File</th>
-              <th>Coverage</th>
+              <th>File dates</th><th>Coverage</th>
               <th>Motion</th>
               <th>Picture</th>
               <th>Audio</th>
@@ -953,7 +1028,9 @@
     _updateAnalysisPanelInPlace() {
       const panel = this.el.querySelector("#sc-analysis-panel");
       if (!panel) return;
+      const pairsOpen = panel.querySelector(".sc-pairs")?.open;
       panel.innerHTML = this._analysisPanelInnerHtml();
+      if (pairsOpen && panel.querySelector(".sc-pairs")) panel.querySelector(".sc-pairs").open = true;
       for (const slot of this.el.querySelectorAll("[data-choice-file]")) {
         slot.innerHTML = this._preferenceBadge(slot.dataset.choiceFile);
       }
@@ -964,16 +1041,12 @@
     _bindAnalysisPanelEvents() {
       this.el.querySelector("#sc-compare")?.addEventListener("click", () => this._runComparison(false));
       this.el.querySelectorAll("[data-pair-a]").forEach(btn => btn.addEventListener("click", () => {
-        if (this.analysisBusy) return;
-        this.leftId = btn.dataset.pairA;
-        this.rightId = btn.dataset.pairB;
-        this.offsetB = 0;
-        this.confirmDeleteSide = null;
-        this._render();
+        const first = [btn.dataset.pairA, btn.dataset.pairB];
+        this._setPlayers([...new Set([...first, ...this.playerIds])].slice(0, this.playerIds.length));
       }));
       this.el.querySelector("#sc-run-quick")?.addEventListener("click", () => this._runChecks(["quick"]));
       this.el.querySelector("#sc-run-refresh")?.addEventListener("click", () => this._runComparison(true));
-      this.el.querySelector("#sc-run-full")?.addEventListener("click", () => this._runFullVerification());
+      this.el.querySelector("#sc-run-full")?.addEventListener("click", () => this._runChecks(["full"]));
       this.el.querySelector("#sc-run-motion")?.addEventListener("click", () => this._runChecks(["align"]));
       this.el.querySelector("#sc-run-audio")?.addEventListener("click", () => this._runChecks(["audio"]));
       this.el.querySelector("#sc-run-picture")?.addEventListener("click", () => this._runPictureInspect());
@@ -997,14 +1070,15 @@
         this._updateAnalysisPanelInPlace();
       });
       this.el.querySelector("#sc-apply-sync")?.addEventListener("click", () => {
-        const pairAlign = this._getActivePairOffset();
-        if (!pairAlign) return;
-        this.offsetB = Math.round(pairAlign.offset * 1000) / 1000;
-        const disp = this.el.querySelector("#sc-offset-display");
-        if (disp) disp.textContent = fmtOffset(this.offsetB);
-        const { vA } = this._getVideos();
-        if (vA) this._seekBoth(vA.currentTime, true);
-        showToast(`Applied sync offset ${fmtOffset(this.offsetB)}`);
+        const entries = this._measuredOffsets();
+        Object.assign(this.offsets, Object.fromEntries(entries));
+        this.el.querySelector("#sc-offset-display").textContent = fmtOffset(this.offsets[this.offsetSide] || 0);
+        this.syncLocked = true;
+        const button = this.el.querySelector("#sc-sync-toggle");
+        button.classList.add("sc-btn-active");
+        button.textContent = "🔗 Sync: ON";
+        this._seekBoth(this._getVideos().vA?.currentTime || 0, true);
+        showToast(entries.map(([side,value]) => letter(side) + " " + fmtOffset(value)).join(" · "));
       });
 
       this.el.querySelectorAll("[data-assign]").forEach((btn) => {
@@ -1022,91 +1096,65 @@
     }
 
     _runComparison(refresh) {
-      return this._runChecks(["quick", "align", "audio"], refresh);
+      return this._runChecks(["quick", "align", "audio", "full"], refresh);
     }
 
     async _runChecks(checks, refresh = false) {
-      if (this.analysisBusy || !this.sceneId || !this.leftId || !this.rightId) return;
-      const token = this._loadToken;
-      const ids = [String(this.leftId), String(this.rightId)];
-      const current = () => !this.destroyed && token === this._loadToken;
-      const labels = { quick: "Checking integrity", align: "Matching footage and measuring motion and picture", audio: "Comparing sound" };
-      let offset = this.offsetB;
-      this.analysisBusy = true;
-      this.analysisCancelled = false;
-      try {
-        for (const [i, check] of checks.entries()) {
-          if (!current() || this.analysisCancelled) break;
-          this.analysisStatus = `${i + 1}/${checks.length} · ${labels[check]}…`;
-          this._updateAnalysisPanelInPlace();
-          const report = await runOp({
-            mode: "analyze", scene_id: this.sceneId, check, refresh,
-            ...(check === "quick" ? {} : { file_ids: ids, offset_sec: offset }),
-          });
-          if (!current() || this.analysisCancelled) break;
-          this.analysis = report;
-          if (check === "align") {
-            const [a,b] = ids;
-            const direct = report.pairs?.[`${a}:${b}`]?.align;
-            const match = direct || report.pairs?.[`${b}:${a}`]?.align;
-            if (["medium", "high"].includes(match?.confidence) && !match.drift_or_cut_detected) {
-              offset = (direct ? 1 : -1) * match.offset_sec;
-            }
-          }
-        }
-      } catch (err) {
-        if (current()) showToast(`Comparison failed: ${err.message}`, true);
-      } finally {
-        if (current()) {
-          this.analysisBusy = false;
-          this.analysisStatus = this.analysisCancelled ? "Comparison stopped." : "";
-          this._updateAnalysisPanelInPlace();
-        }
-      }
-    }
-
-    async _runFullVerification() {
       if (this.analysisBusy || !this.sceneId) return;
       const token = this._loadToken;
-      const files = this.scene?.files || [];
+      const current = () => !this.destroyed && token === this._loadToken;
+      const ids = this.scene.files.map(f => String(f.id)).filter(id => !this.missingIds.includes(id));
+      const steps = [];
+      for (const id of ids) if (checks.includes("quick")) steps.push(["quick", [id]]);
+      for (const [i,a] of ids.entries()) {
+        for (const b of ids.slice(i + 1)) {
+          for (const check of ["align","audio"]) if (checks.includes(check)) steps.push([check,[a,b]]);
+        }
+      }
+      if (checks.includes("full")) for (const id of ids) steps.push(["full",[id]]);
+      const labels = { quick: "Quick check", align: "Motion and picture", audio: "Audio", full: "Full decode" };
+      const failures = [];
+      const refreshedMotion = new Set();
       this.analysisBusy = true;
       this.analysisCancelled = false;
-
       try {
-        for (let i = 0; i < files.length; i++) {
-          if (this.destroyed || token !== this._loadToken || this.analysisCancelled) break;
-          const f = files[i];
-          this.analysisStatus = `Full verify ${i + 1}/${files.length}: ${f.basename}…`;
+        for (const [i,[check,files]] of steps.entries()) {
+          if (!current() || this.analysisCancelled) break;
+          const [a,b] = files;
+          const pair = activePair(this.analysis?.pairs,a,b);
+          const prior = b ? pair?.[check] : this.analysis?.files?.[a]?.[check];
+          if (!refresh && prior?.state === "done" &&
+              (check !== "align" || pair.picture_samples?.state === "done") &&
+              (check !== "audio" || !checks.includes("align") || pair.audio.offset_sec === pair.align?.offset_sec)) continue;
+          const task = labels[check] + " " + files.map(id => "#" + id).join(" ↔ ");
+          this.analysisStatus = (i + 1) + "/" + steps.length + " · " + task;
           this._updateAnalysisPanelInPlace();
-
-          const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-          this._activeJobId = jobId;
-          const rep = await runOp({
-            mode: "analyze",
-            scene_id: this.sceneId,
-            file_ids: [String(f.id)],
-            check: "full",
-            refresh: false,
-            job_id: jobId,
-          });
-          if (this.destroyed || token !== this._loadToken) return;
-          this._activeJobId = null;
-          if (rep && rep.cancelled) {
-            this.analysisCancelled = true;
-            break;
+          const job = check === "full" ? "job_" + Date.now() + "_" + Math.random().toString(36).slice(2) : null;
+          this._activeJobId = job;
+          const aligned = ["high","medium"].includes(pair?.align?.confidence) && !pair.align.drift_or_cut_detected;
+          const offset = aligned ? pair.align.offset_sec : 0;
+          try {
+            const report = await runOp({
+              mode: "analyze", scene_id: this.sceneId, check, refresh,
+              file_ids: files, job_id: job,
+              offset_sec: this.analysis?.pairs?.[a + ":" + b] ? offset : -offset,
+              refresh_motion_ids: files.filter(id => !refreshedMotion.has(id)),
+            });
+            if (!current() || this.analysisCancelled || report?.cancelled) break;
+            this.analysis = report;
+            if (check === "align") files.forEach(id => refreshedMotion.add(id));
+            const result = b ? activePair(report.pairs,a,b)?.[check] : report.files?.[a]?.[check];
+            if (result?.state !== "done") failures.push(task);
+          } catch {
+            if (current()) failures.push(task);
           }
-          this.analysis = rep;
-        }
-        this.analysisStatus = this.analysisCancelled ? "Verification cancelled." : "";
-      } catch (err) {
-        if (!this.destroyed && token === this._loadToken) {
-          showToast(`Full verification failed: ${err.message}`, true);
-          this.analysisStatus = "";
         }
       } finally {
-        if (!this.destroyed && token === this._loadToken) {
+        if (current()) {
           this._activeJobId = null;
           this.analysisBusy = false;
+          this.analysisStatus = this.analysisCancelled ? "Stopped. Analyze all to resume." :
+            failures.length ? "Incomplete · " + failures.join(", ") : "";
           this._updateAnalysisPanelInPlace();
         }
       }
@@ -1288,7 +1336,7 @@
             <div class="sc-pane-top-row">
               <div class="sc-pane-label">
                 <span class="sc-badge ${isPrimary ? "sc-badge-primary" : "sc-badge-secondary"}">
-                  <span data-player-position="${escHtml(fid)}">${filePosition(fid, this.leftId, this.rightId)}</span> · ${isPrimary ? "Primary" : "Secondary"}
+                  <span data-player-position="${escHtml(fid)}">${filePosition(fid, ...this.playerIds)}</span> · ${isPrimary ? "Primary" : "Secondary"}
                 </span>
                 ${fileSelect}
               </div>
@@ -1301,6 +1349,7 @@
                 <button class="sc-btn sc-btn-sm sc-btn-danger" data-action="ask-delete" data-side="${side}">Delete This File</button>
               </div>
             </div>
+            <div class="sc-file-dates">${fileDates(this.probes[fid]?.dates).replaceAll("<br>", " · ")}</div>
             <div class="sc-filepath" title="${escHtml(file.path)}">${escHtml(file.path)}</div>
             <div class="sc-specs">
               <span class="sc-spec-pill">${file.width || "?"}×${file.height || "?"}</span>
@@ -1326,18 +1375,16 @@
 
     _render() {
       const files = this.scene.files;
-      const leftFile = this._getFile(this.leftId) || files[0];
-      const rightFile = this._getFile(this.rightId) || files[1];
-      const maxDur = Math.max(leftFile.duration || 0, rightFile.duration || 0, 1);
+      const visible = this.playerIds.map(id => this._getFile(id));
+      const maxDur = Math.max(1, ...visible.map(f => f.duration || 0));
 
       this.el.innerHTML = `
         ${this._headerHtml(true)}
         <div class="sc-analysis-panel" id="sc-analysis-panel" ${this.analysisExpanded ? "" : "hidden"}>
           ${this._analysisPanelInnerHtml()}
         </div>
-        <div class="sc-body">
-          ${this._paneHtml("left", leftFile, files)}
-          ${this._paneHtml("right", rightFile, files)}
+        <div class="sc-body sc-count-${visible.length}">
+          ${visible.map((file, i) => this._paneHtml(sides[i], file, files)).join("")}
         </div>
         <div class="sc-controls">
           <div class="sc-scrubber-row">
@@ -1368,10 +1415,9 @@
                 ${this.syncLocked ? "🔗 Sync: ON" : "🔓 Sync: OFF"}
               </button>
               <span class="sc-control-label">Audio:</span>
-              <button class="sc-btn ${this.audioMode === "left" ? "sc-btn-primary" : ""}" data-audio="left">Left (A)</button>
-              <button class="sc-btn ${this.audioMode === "right" ? "sc-btn-primary" : ""}" data-audio="right">Right (B)</button>
+              ${visible.map((_,i) => `<button class="sc-btn" data-audio="${sides[i]}">${letter(sides[i])}</button>`).join("")}
               <button class="sc-btn ${this.audioMode === "mute" ? "sc-btn-primary" : ""}" data-audio="mute">Mute</button>
-              <button class="sc-btn ${this.loudnessMatch ? "sc-btn-active" : ""}" id="sc-loudness-btn" disabled title="Run Audio Check first to enable temporary loudness matching">⚖ Loudness</button>
+              <button class="sc-btn ${this.loudnessMatch ? "sc-btn-active" : ""}" id="sc-loudness-btn" disabled title="Run Audio Check first to enable temporary loudness matching">⚖ A/B loudness</button>
               <span class="sc-volume-wrap" title="Synced volume for both videos">
                 <span class="sc-control-label">🔊</span>
                 <input type="range" class="sc-volume-slider" id="sc-volume" min="0" max="1" step="0.02" value="${this.volume}" />
@@ -1380,10 +1426,12 @@
             </div>
 
             <div class="sc-control-group">
-              <span class="sc-control-label">B Offset:</span>
+              <select id="sc-offset-side" class="sc-select" aria-label="Offset relative to A">
+                ${sides.slice(1, visible.length).map(side => `<option value="${side}" ${this.offsetSide === side ? "selected" : ""}>${letter(side)} offset</option>`).join("")}
+              </select>
               <button class="sc-btn" data-offset="-1">-1s</button>
               <button class="sc-btn" data-offset="-0.1">-0.1s</button>
-              <span class="sc-time" id="sc-offset-display" style="min-width:64px;">${fmtOffset(this.offsetB)}</span>
+              <span class="sc-time" id="sc-offset-display" style="min-width:64px;">${fmtOffset(this.offsets[this.offsetSide] || 0)}</span>
               <button class="sc-btn" data-offset="0.1">+0.1s</button>
               <button class="sc-btn" data-offset="1">+1s</button>
               <button class="sc-btn" data-offset="reset">Reset</button>
@@ -1404,6 +1452,10 @@
     }
 
     _bindHeaderEvents() {
+      this.el.querySelector("#sc-layout")?.addEventListener("change", event => {
+        const ids = [...new Set([...this.playerIds, ...this.scene.files.map(f => String(f.id))])];
+        this._setPlayers(ids.slice(0, Number(event.target.value)));
+      });
       this.el.querySelector("#sc-toggle-analysis")?.addEventListener("click", (event) => {
         const panel = this.el.querySelector("#sc-analysis-panel");
         this.analysisExpanded = !this.analysisExpanded;
@@ -1505,15 +1557,30 @@
       await this.loadScene(pick.id, false);
     }
 
-    _assignPane(side, fid) {
-      const [target, other] = side === "left" ? ["leftId", "rightId"] : ["rightId", "leftId"];
-      if (this[target] === fid) return;
-      const swapping = this[other] === fid;
-      if (swapping) this[other] = this[target];
-      this[target] = fid;
-      this.offsetB = swapping ? computeOffsetOnSwap(this.offsetB) : 0;
+    _setPlayers(ids) {
+      const old = this.playerIds;
+      const offset = id => this.offsets[sides[old.indexOf(id)]] || 0;
+      const base = offset(ids[0]);
+      const next = Object.fromEntries(ids.map((id,i) => [sides[i],
+        old.includes(id) && old.includes(ids[0]) ? +(offset(id) - base).toFixed(3) : 0]));
+      this.resumeAt = Math.max(0, (this._getVideos().vA?.currentTime || 0) + base);
+      this._releaseVideos();
+      this.playerIds = ids;
+      this.offsets = next;
+      if (!ids[sides.indexOf(this.offsetSide)]) this.offsetSide = "right";
+      if (this.audioMode !== "mute" && !ids[sides.indexOf(this.audioMode)]) this.audioMode = "left";
       this.confirmDeleteSide = null;
+      this.loopActive = false;
       this._render();
+    }
+
+    _assignPane(side, fid) {
+      const ids = [...this.playerIds];
+      const index = sides.indexOf(side), other = ids.indexOf(fid);
+      if (other === index || index < 0 || index >= ids.length) return;
+      if (other >= 0) ids[other] = ids[index];
+      ids[index] = fid;
+      this._setPlayers(ids);
     }
 
     _bindPaneEvents() {
@@ -1541,7 +1608,7 @@
 
       const side = this.confirmDeleteSide;
       const files = this.scene?.files || [];
-      const targetId = side === "left" ? this.leftId : this.rightId;
+      const targetId = this.playerIds[sides.indexOf(side)];
       const file = this._getFile(targetId);
       const pane = this.el.querySelector(`.sc-pane[data-side="${side}"]`);
       const header = pane?.querySelector(".sc-pane-header");
@@ -1582,7 +1649,7 @@
       bar.className = "sc-confirm-bar";
       bar.innerHTML = `
         <div class="sc-confirm-row">
-          <span>Permanently delete <strong>${filePosition(targetId, this.leftId, this.rightId)} · #${escHtml(targetId)} — ${escHtml(file.basename)}</strong> (${fmtBytes(file.size)}) from disk?</span>
+          <span>Permanently delete <strong>${filePosition(targetId, ...this.playerIds)} · #${escHtml(targetId)} — ${escHtml(file.basename)}</strong> (${fmtBytes(file.size)}) from disk?</span>
           <div style="display:flex;gap:6px;flex-shrink:0;">
             <button class="sc-btn sc-btn-danger" data-action="confirm-delete" data-side="${side}">Yes, Delete</button>
             <button class="sc-btn" data-action="cancel-delete">Cancel</button>
@@ -1605,276 +1672,133 @@
     }
 
     _bindVideoSync() {
-      const { vA, vB } = this._getVideos();
-      if (!vA || !vB) return;
-
-      const statusA = this.el.querySelector("#sc-status-left");
-      const statusB = this.el.querySelector("#sc-status-right");
+      this.syncAbort?.abort();
+      this.syncAbort = new AbortController();
+      const options = { signal: this.syncAbort.signal };
+      const players = this._players();
+      const master = players[0];
+      if (!master) return;
       const scrubber = this.el.querySelector("#sc-scrubber");
-      const timeDisplay = this.el.querySelector("#sc-time-display");
-      const playBtn = this.el.querySelector("#sc-play-btn");
-
-      const updateStatus = (video, el) => {
-        if (!el) return;
-        if (video.error) {
-          el.textContent = "Codec not playable in browser";
-          el.style.color = "#ffc9c9";
-          el.style.display = "block";
-        } else if (video.readyState < 2) {
-          el.textContent = "Buffering…";
-          el.style.display = "block";
+      const play = this.el.querySelector("#sc-play-btn");
+      const clock = this.el.querySelector("#sc-time-display");
+      const offset = p => this.offsets[p.side] || 0;
+      const time = p => p.video.currentTime - offset(p);
+      const update = () => {
+        scrubber.value = time(master);
+        clock.textContent = fmtTime(time(master)) + " / " + fmtTime(Number(scrubber.max));
+        play.textContent = master.video.paused ? "▶ Play" : "⏸ Pause";
+      };
+      const seek = (p, t, tolerance = 0.04) => {
+        const v = p.video;
+        if (!v.readyState) { p.pending = t; return; }
+        const target = Math.max(0, Math.min(v.duration, t + offset(p)));
+        if (Math.abs(target - v.currentTime) <= tolerance) return;
+        p.target = target;
+        v.currentTime = target;
+      };
+      const start = p => {
+        if (!p.video.paused || p.video.error) return;
+        p.starting = true;
+        p.video.play().catch(err => {
+          p.starting = false;
+          if (err.name === "NotAllowedError" && !options.signal.aborted && !p.video.muted) {
+            this.audioMode = "mute";
+            this._applyAudioMode();
+            start(p);
+          }
+        });
+      };
+      const follow = (p, t, tolerance) => {
+        const target = t + offset(p);
+        seek(p, t, tolerance);
+        if (target < 0 || target >= p.video.duration) {
+          p.holding = true;
+          p.video.pause();
         } else {
-          el.style.display = "none";
+          p.holding = false;
+          start(p);
         }
       };
-
-      const echo = {
-        A: { seekTarget: null, seekAt: 0, playAt: 0, pauseAt: 0, rate: null, rateAt: 0, vol: null, volAt: 0 },
-        B: { seekTarget: null, seekAt: 0, playAt: 0, pauseAt: 0, rate: null, rateAt: 0, vol: null, volAt: 0 },
-      };
-      const pendingSeek = { A: null, B: null };
-
-      const clampTime = (v, t) => {
-        const dur = Number.isFinite(v.duration) ? v.duration : Infinity;
-        return Math.max(0, Math.min(dur, t));
-      };
-
-      const programmaticSeek = (video, key, targetTime, force) => {
-        const clamped = clampTime(video, targetTime);
-        if (video.readyState < 1) {
-          pendingSeek[key] = clamped;
-          return;
-        }
-        const eps = force ? 0.001 : 0.04;
-        if (Math.abs(video.currentTime - clamped) <= eps) return;
-        echo[key].seekTarget = clamped;
-        echo[key].seekAt = performance.now();
-        video.currentTime = clamped;
-      };
-
-      const isSeekEcho = (video, key) => {
-        const e = echo[key];
-        if (e.seekTarget === null) return false;
-        if (performance.now() - e.seekAt > 2000) {
-          e.seekTarget = null;
-          return false;
-        }
-        return Math.abs(video.currentTime - e.seekTarget) < 0.35;
-      };
-
-      vA.addEventListener("loadedmetadata", () => {
-        if (pendingSeek.A !== null) {
-          const t = pendingSeek.A;
-          pendingSeek.A = null;
-          programmaticSeek(vA, "A", t, true);
-        }
-      });
-      vB.addEventListener("loadedmetadata", () => {
-        if (pendingSeek.B !== null) {
-          const t = pendingSeek.B;
-          pendingSeek.B = null;
-          programmaticSeek(vB, "B", t, true);
-        }
-      });
-
-      const updateMasterTime = (timeA) => {
-        const dur = Math.max(
-          Number.isFinite(vA.duration) ? vA.duration : 0,
-          Number.isFinite(vB.duration) ? vB.duration : 0,
-          1
-        );
-        if (scrubber) {
-          scrubber.max = dur;
-          scrubber.value = Math.max(0, Math.min(dur, timeA));
-        }
-        if (timeDisplay) {
-          timeDisplay.textContent = `${fmtTime(timeA)} / ${fmtTime(dur)}`;
+      this._programmaticSeekBoth = (t, force) => {
+        for (const p of players) {
+          if (p === master || this.syncLocked) seek(p, t, force ? 0.001 : 0.04);
         }
       };
-
-      const syncSeek = (srcVideo, srcKey, dstVideo, dstKey, offset, isSeeked) => {
-        if (isSeekEcho(srcVideo, srcKey)) {
-          if (isSeeked) echo[srcKey].seekTarget = null;
-          return;
-        }
-        if (srcKey === "A") updateMasterTime(srcVideo.currentTime);
-        else updateMasterTime(Math.max(0, srcVideo.currentTime - this.offsetB));
-        if (!this.syncLocked) return;
-        programmaticSeek(dstVideo, dstKey, srcVideo.currentTime + offset, false);
-      };
-
-      const syncPlay = (srcVideo, srcKey, dstVideo, dstKey, offset) => {
-        if (playBtn) playBtn.textContent = "⏸ Pause";
-        const now = performance.now();
-        if (now - echo[srcKey].playAt < 500) {
-          echo[srcKey].playAt = 0;
-          return;
-        }
-        if (!this.syncLocked) return;
-        const target = clampTime(dstVideo, srcVideo.currentTime + offset);
-        if (dstVideo.readyState >= 1 && Math.abs(dstVideo.currentTime - target) > 0.25) {
-          programmaticSeek(dstVideo, dstKey, target, false);
-        }
-        if (dstVideo.paused) {
-          echo[dstKey].playAt = performance.now();
-          dstVideo.play().catch(() => {});
-        }
-      };
-
-      const syncPause = (srcVideo, srcKey, dstVideo, dstKey) => {
-        if (playBtn) playBtn.textContent = "▶ Play";
-        const now = performance.now();
-        if (now - echo[srcKey].pauseAt < 500) {
-          echo[srcKey].pauseAt = 0;
-          return;
-        }
-        if (!this.syncLocked) return;
-        if (!dstVideo.paused) {
-          echo[dstKey].pauseAt = performance.now();
-          dstVideo.pause();
-        }
-      };
-
-      const syncRate = (srcVideo, srcKey, dstVideo, dstKey) => {
-        const now = performance.now();
-        if (echo[srcKey].rate === srcVideo.playbackRate && now - echo[srcKey].rateAt < 500) {
-          return;
-        }
-        this.playbackRate = srcVideo.playbackRate;
-        const rateSel = this.el.querySelector("#sc-rate-select");
-        if (rateSel) rateSel.value = String(srcVideo.playbackRate);
-        if (!this.syncLocked) return;
-        if (dstVideo.playbackRate !== srcVideo.playbackRate) {
-          echo[dstKey].rate = srcVideo.playbackRate;
-          echo[dstKey].rateAt = now;
-          dstVideo.playbackRate = srcVideo.playbackRate;
-        }
-      };
-
-      const updateVolumeUi = (vol) => {
-        const slider = this.el.querySelector("#sc-volume");
-        const pct = this.el.querySelector("#sc-volume-pct");
-        if (slider) slider.value = String(vol);
-        if (pct) pct.textContent = `${Math.round(vol * 100)}%`;
-      };
-
-      const syncVolume = (srcVideo, srcKey, dstVideo, dstKey) => {
-        const now = performance.now();
-        if (echo[srcKey].vol !== null && Math.abs(echo[srcKey].vol - srcVideo.volume) < 0.005 && now - echo[srcKey].volAt < 500) {
-          return;
-        }
-        this.volume = srcVideo.volume;
-        saveVolume(this.volume);
-        updateVolumeUi(this.volume);
-        if (Math.abs(dstVideo.volume - srcVideo.volume) >= 0.005) {
-          echo[dstKey].vol = srcVideo.volume;
-          echo[dstKey].volAt = now;
-          dstVideo.volume = srcVideo.volume;
-        }
-      };
-
-      ["loadeddata", "canplay", "waiting", "playing", "error"].forEach((ev) => {
-        vA.addEventListener(ev, () => updateStatus(vA, statusA));
-        vB.addEventListener(ev, () => updateStatus(vB, statusB));
-      });
-
-      vA.addEventListener("seeking", () => syncSeek(vA, "A", vB, "B", this.offsetB, false));
-      vA.addEventListener("seeked", () => syncSeek(vA, "A", vB, "B", this.offsetB, true));
-      vB.addEventListener("seeking", () => syncSeek(vB, "B", vA, "A", -this.offsetB, false));
-      vB.addEventListener("seeked", () => syncSeek(vB, "B", vA, "A", -this.offsetB, true));
-
-      vA.addEventListener("play", () => syncPlay(vA, "A", vB, "B", this.offsetB));
-      vB.addEventListener("play", () => syncPlay(vB, "B", vA, "A", -this.offsetB));
-      vA.addEventListener("pause", () => syncPause(vA, "A", vB, "B"));
-      vB.addEventListener("pause", () => syncPause(vB, "B", vA, "A"));
-
-      vA.addEventListener("ratechange", () => syncRate(vA, "A", vB, "B"));
-      vB.addEventListener("ratechange", () => syncRate(vB, "B", vA, "A"));
-
-      vA.addEventListener("volumechange", () => syncVolume(vA, "A", vB, "B"));
-      vB.addEventListener("volumechange", () => syncVolume(vB, "B", vA, "A"));
-
-      this._programmaticSetVolume = (vol) => {
-        const clamped = Math.max(0, Math.min(1, vol));
-        this.volume = clamped;
-        saveVolume(clamped);
-        updateVolumeUi(clamped);
-        const now = performance.now();
-        echo.A.vol = clamped;
-        echo.A.volAt = now;
-        echo.B.vol = clamped;
-        echo.B.volAt = now;
-        vA.volume = clamped;
-        vB.volume = clamped;
-      };
-
-      echo.A.vol = this.volume;
-      echo.A.volAt = performance.now();
-      echo.B.vol = this.volume;
-      echo.B.volAt = performance.now();
-      vA.volume = this.volume;
-      vB.volume = this.volume;
-
-      this._programmaticSeekBoth = (targetA, force) => {
-        programmaticSeek(vA, "A", targetA, force);
-        if (this.syncLocked) {
-          programmaticSeek(vB, "B", targetA + this.offsetB, force);
-        }
-        updateMasterTime(targetA);
-      };
-
       this._programmaticTogglePlay = () => {
-        if (vA.paused) {
-          echo.A.playAt = performance.now();
-          vA.play().catch(() => {});
-          if (this.syncLocked) {
-            echo.B.playAt = performance.now();
-            vB.play().catch(() => {});
-          }
-        } else {
-          echo.A.pauseAt = performance.now();
-          vA.pause();
-          if (this.syncLocked) {
-            echo.B.pauseAt = performance.now();
-            vB.pause();
-          }
-        }
+        if (master.video.paused) {
+          if (master.video.ended) this._programmaticSeekBoth(0, true);
+          master.video.play().catch(() => {});
+        } else master.video.pause();
       };
-
+      this._programmaticSetVolume = vol => {
+        this.volume = vol;
+        saveVolume(vol);
+        this.el.querySelector("#sc-volume").value = vol;
+        this.el.querySelector("#sc-volume-pct").textContent = Math.round(vol * 100) + "%";
+        for (const {video} of players) if (video.volume !== vol) video.volume = vol;
+      };
+      for (const p of players) {
+        const v = p.video;
+        const on = (ev, fn) => v.addEventListener(ev, fn, options);
+        const status = this.el.querySelector("#sc-status-" + p.side);
+        const showStatus = () => {
+          status.textContent = v.error ? "Playback failed · " + fmtTime(v.currentTime) : "Buffering…";
+          status.style.display = v.error || v.readyState < 2 ? "block" : "none";
+        };
+        for (const ev of ["error", "waiting", "canplay", "playing", "loadeddata"]) on(ev, showStatus);
+        showStatus();
+        on("loadedmetadata", () => {
+          if (p.pending != null) seek(p, p.pending, 0.001);
+          p.pending = null;
+        });
+        on("seeked", () => {
+          const echo = p.target != null && Math.abs(p.target - v.currentTime) < 0.35;
+          p.target = null;
+          if (!echo && this.syncLocked) {
+            for (const other of players) if (other !== p) seek(other, time(p));
+          }
+          update();
+        });
+        on("play", () => {
+          const echo = p.starting;
+          p.starting = p.holding = false;
+          update();
+          if (echo || !this.syncLocked) return;
+          for (const other of players) if (other !== p) follow(other, time(p), 0.25);
+        });
+        on("pause", () => {
+          update();
+          if (!this.syncLocked || p.holding || v.ended || !v.paused) return;
+          for (const other of players) if (other !== p) other.video.pause();
+        });
+        on("ratechange", () => {
+          if (!this.syncLocked) return;
+          this.playbackRate = v.playbackRate;
+          for (const {video} of players) if (video.playbackRate !== v.playbackRate) video.playbackRate = v.playbackRate;
+        });
+        on("volumechange", () => {
+          if (v.volume !== this.volume) this._programmaticSetVolume(v.volume);
+          if (!v.muted && p.side !== this.audioMode) {
+            this.audioMode = p.side;
+            this._applyAudioMode();
+          }
+        });
+        v.volume = this.volume;
+        v.playbackRate = this.playbackRate;
+      }
+      master.video.addEventListener("timeupdate", update, options);
       this._startAutoplay = () => {
-        vA.playbackRate = this.playbackRate;
-        vB.playbackRate = this.playbackRate;
-        echo.A.playAt = performance.now();
-        echo.B.playAt = performance.now();
-        const pA = vA.play();
-        const pB = vB.play();
-        if (pA && typeof pA.catch === "function") {
-          pA.catch((err) => {
-            if (err && err.name === "NotAllowedError") {
-              this.audioMode = "mute";
-              this._applyAudioMode();
-              echo.A.playAt = performance.now();
-              echo.B.playAt = performance.now();
-              vA.play().catch(() => {});
-              vB.play().catch(() => {});
-            }
-          });
-        }
-        if (pB && typeof pB.catch === "function") pB.catch(() => {});
+        for (const p of players) follow(p, this.resumeAt || 0, 0.001);
+        this.resumeAt = 0;
       };
-
-      vA.addEventListener("timeupdate", () => updateMasterTime(vA.currentTime));
-
       this._stopDriftTimer();
       this._driftTimer = setInterval(() => {
-        if (!this.syncLocked) return;
-        if (!vA.paused && !vB.paused && vA.readyState >= 2 && vB.readyState >= 2 && !vA.seeking && !vB.seeking) {
-          const expectedB = clampTime(vB, vA.currentTime + this.offsetB);
-          if (Math.abs(vB.currentTime - expectedB) > 0.35) {
-            programmaticSeek(vB, "B", expectedB, false);
-          }
+        if (!this.syncLocked || master.video.paused || master.video.seeking || master.video.readyState < 2) return;
+        for (const p of players.slice(1)) {
+          if (!p.video.seeking && !p.video.error && (!p.video.paused || p.holding || p.video.ended))
+            follow(p, time(master), 0.35);
         }
-      }, 1000);
+      }, 400);
     }
 
     _stopDriftTimer() {
@@ -1900,19 +1824,15 @@
     }
 
     _applyAudioMode() {
-      const { vA, vB } = this._getVideos();
-      if (vA) vA.muted = this.audioMode !== "left";
-      if (vB) vB.muted = this.audioMode !== "right";
+      for (const {video,side} of this._players()) video.muted = this.audioMode !== side;
       this.el.querySelectorAll("[data-audio]").forEach((btn) => {
         btn.classList.toggle("sc-btn-primary", btn.dataset.audio === this.audioMode);
       });
     }
 
     _applyZoom() {
-      const { vA, vB } = this._getVideos();
       const t = this.zoomLevel > 1 ? `scale(${this.zoomLevel})` : "";
-      if (vA) vA.style.transform = t;
-      if (vB) vB.style.transform = t;
+      for (const {video} of this._players()) video.style.transform = t;
       const btn = this.el.querySelector("#sc-zoom-toggle");
       if (btn) btn.textContent = `🔍 ${this.zoomLevel}x`;
     }
@@ -1973,10 +1893,9 @@
       });
 
       const stepFrame = (dir) => {
-        const { vA, vB } = this._getVideos();
-        if (!vA || !vB) return;
-        vA.pause();
-        vB.pause();
+        const vA = this._players()[0]?.video;
+        if (!vA) return;
+        for (const {video} of this._players()) video.pause();
         const fps = this._getFile(this.leftId)?.frame_rate || 30;
         const delta = Math.max(1 / fps, 0.016);
         this._seekBoth(vA.currentTime + dir * delta, true);
@@ -2014,9 +1933,7 @@
       this.el.querySelector("#sc-rate-select")?.addEventListener("change", (e) => {
         const rate = parseFloat(e.target.value);
         this.playbackRate = rate;
-        const { vA, vB } = this._getVideos();
-        if (vA) vA.playbackRate = rate;
-        if (vB) vB.playbackRate = rate;
+        for (const {video} of this._players()) video.playbackRate = rate;
       });
 
       const syncBtn = this.el.querySelector("#sc-sync-toggle");
@@ -2038,23 +1955,26 @@
         if (this._programmaticSetVolume) this._programmaticSetVolume(vol);
       });
 
-      this.el.querySelectorAll("[data-offset]").forEach((btn) => {
+      const display = () => {
+        this.el.querySelector("#sc-offset-display").textContent = fmtOffset(this.offsets[this.offsetSide] || 0);
+      };
+      this.el.querySelector("#sc-offset-side")?.addEventListener("change", e => {
+        this.offsetSide = e.target.value;
+        display();
+      });
+      this.el.querySelectorAll("[data-offset]").forEach(btn => {
         btn.addEventListener("click", () => {
-          const val = btn.dataset.offset;
-          if (val === "reset") this.offsetB = 0;
-          else this.offsetB = Math.round((this.offsetB + parseFloat(val)) * 1000) / 1000;
-
-          const disp = this.el.querySelector("#sc-offset-display");
-          if (disp) disp.textContent = fmtOffset(this.offsetB);
-
-          const { vA } = this._getVideos();
-          if (vA) this._seekBoth(vA.currentTime, true);
+          const value = btn.dataset.offset;
+          const old = this.offsets[this.offsetSide] || 0;
+          this.offsets[this.offsetSide] = value === "reset" ? 0 : +(old + Number(value)).toFixed(3);
+          display();
+          this._seekBoth(this._getVideos().vA?.currentTime || 0, true);
         });
       });
     }
 
     async _makePrimary(side) {
-      const targetId = side === "left" ? this.leftId : this.rightId;
+      const targetId = this.playerIds[sides.indexOf(side)];
       try {
         await gql(
           `mutation SetPrimary($id: ID!, $primary: ID!) {
@@ -2074,7 +1994,7 @@
       this.busy = true;
 
       const files = this.scene?.files || [];
-      const targetId = side === "left" ? this.leftId : this.rightId;
+      const targetId = this.playerIds[sides.indexOf(side)];
       const targetFile = this._getFile(targetId);
 
       if (!targetFile) {
@@ -2165,10 +2085,9 @@
         if (vA) this._seekBoth(vA.currentTime + 5, false);
       } else if (e.key === "," || e.key === ".") {
         e.preventDefault();
-        const { vA, vB } = this._getVideos();
-        if (!vA || !vB) return;
-        vA.pause();
-        vB.pause();
+        const vA = this._players()[0]?.video;
+        if (!vA) return;
+        for (const {video} of this._players()) video.pause();
         const fps = this._getFile(this.leftId)?.frame_rate || 30;
         const delta = Math.max(1 / fps, 0.016);
         this._seekBoth(vA.currentTime + (e.key === "." ? 1 : -1) * delta, true);

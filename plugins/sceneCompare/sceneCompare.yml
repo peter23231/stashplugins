@@ -1,6 +1,6 @@
 name: Scene Compare
-description: Side-by-side synchronized video comparison for scenes with multiple files, with integrity verification, alignment, motion/picture/audio analysis, explainable recommendations, and safe deletion.
-version: 0.4.1
+description: Synchronized comparison of two to four videos with automatic all-file analysis for scenes with multiple files, with integrity verification, alignment, motion/picture/audio analysis, explainable recommendations, and safe deletion.
+version: 0.5.0
 exec:
   - python3
   - "{pluginDir}/backend.py"

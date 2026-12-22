@@ -323,6 +323,17 @@ class TestSyntheticFixtures(unittest.TestCase):
         self.assertEqual(m["state"], "failed")
         self.assertEqual(m["reason"], "file_missing")
 
+    def test_date_sources_are_distinct(self):
+        from types import SimpleNamespace
+        st = SimpleNamespace(st_birthtime=123, st_mtime=456, st_ctime=789)
+        dates = analyzer.file_dates("unused", st, [{"tags": {"creation_time": "2020-01-01T00:00:00Z"}}])
+        self.assertEqual(dates["birth_time"], 123)
+        self.assertEqual(dates["modified_time"], 456)
+        self.assertEqual(dates["media_created"], "2020-01-01T00:00:00Z")
+        st.st_birthtime = 0
+        self.assertIsNone(analyzer.file_dates("unused", st, [])["birth_time"])
+        self.assertIn("dates", analyzer.probe_file(self.clean_30))
+
     def test_zero_filled_tail_detected_as_damaged(self):
         res_full = analyzer.verify_full(self.zero_tail)
         self.assertEqual(res_full["state"], "done")

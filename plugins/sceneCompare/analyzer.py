@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import sys
 import re
 import select
 import shutil
@@ -20,7 +21,7 @@ import subprocess
 import tempfile
 import time
 
-ANALYZER_VERSION = "1.1.0"
+ANALYZER_VERSION = "1.2.0"
 
 # Low-resolution grayscale fingerprint dimensions (fast, deterministic, stdlib-only)
 FP_W = 32
@@ -215,6 +216,23 @@ class AnalysisCache:
 # ---------------------------------------------------------------------------
 # Phase 1: Rich Probe & Completeness Verification
 # ---------------------------------------------------------------------------
+def file_dates(path, st, metadata):
+    """Filesystem birth, modification and media timestamps have different meanings."""
+    born = getattr(st, "st_birthtime", None)
+    if born is None and sys.platform.startswith("linux"):
+        # GNU stat uses statx where available. NFS and BusyBox may report no birth time.
+        try:
+            result = subprocess.run(["stat", "-L", "-c", "%W", "--", path],
+                                    capture_output=True, text=True, timeout=3, check=True)
+            born = int(result.stdout.strip())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    media = next((item.get("tags", {}).get("creation_time") for item in metadata
+                  if (item.get("tags") or {}).get("creation_time")), None)
+    return {"birth_time": born if born and born > 0 else None,
+            "modified_time": st.st_mtime, "media_created": media}
+
+
 def probe_file(path, timeout=20):
     """Run ffprobe and return full container + stream metadata. Unknown fields stay None."""
     if not path or not os.path.exists(path):
@@ -320,6 +338,7 @@ def probe_file(path, timeout=20):
         "state": "done",
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,
+        "dates": file_dates(path, st, [fmt, *(raw.get("streams") or [])]),
         "format_name": fmt.get("format_name") or None,
         "duration": _safe_float(fmt.get("duration")),
         "bit_rate": _safe_int(fmt.get("bit_rate")),

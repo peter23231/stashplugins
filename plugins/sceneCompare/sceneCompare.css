@@ -705,3 +705,24 @@
 .sc-pane-header [data-choice-file]:has(.sc-choice-pending) { border-color: #ffd28a; }
 .sc-badge.sc-choice { background: #62e6be; color: #092d26; }
 .sc-badge.sc-choice-pending { background: #ffd28a; color: #402500; }
+
+.sc-file-dates {
+  color: #c1d4eb;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.sc-pane { min-width: 0; }
+.sc-body.sc-count-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.sc-body.sc-count-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+:is(.sc-count-3, .sc-count-4) .sc-pane-top-row { flex-wrap: wrap; }
+:is(.sc-count-3, .sc-count-4) .sc-filepath { display: none; }
+:is(.sc-count-3, .sc-count-4) .sc-pane-header { gap: 2px; padding: 3px 6px; }
+:is(.sc-count-3, .sc-count-4) .sc-file-select { min-width: 0; }
+.sc-body .sc-pane { min-height: 215px; }
+.sc-page .sc-body { overflow-y: auto; }
+@media (max-width: 900px) {
+  .sc-page .sc-body { grid-template-columns: 1fr; grid-template-rows: none; grid-auto-rows: minmax(280px, 1fr); }
+}

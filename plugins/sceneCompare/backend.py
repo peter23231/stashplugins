@@ -359,13 +359,13 @@ def analyze_scene(server_conn, args, gql_fn=gql_query, cache=None):
                     path_a, path_b, probe_a, probe_b, num_windows=num_windows, window_sec=window_sec
                 ),
             )
-            # Also compute motion pair if motion samples exist (or sample them now)
+            refresh_motion = args.get("refresh_motion_ids", [id_a, id_b])
             m_a, _ = _get_cached_or_run(
-                cache, analyzer.fingerprint_key(fp_a, "motion"), refresh,
+                cache, analyzer.fingerprint_key(fp_a, "motion"), refresh and id_a in refresh_motion,
                 lambda: analyzer.sample_motion(path_a, probe_a, num_windows=num_windows, window_sec=window_sec),
             )
             m_b, _ = _get_cached_or_run(
-                cache, analyzer.fingerprint_key(fp_b, "motion"), refresh,
+                cache, analyzer.fingerprint_key(fp_b, "motion"), refresh and id_b in refresh_motion,
                 lambda: analyzer.sample_motion(path_b, probe_b, num_windows=num_windows, window_sec=window_sec),
             )
             mp_key = analyzer.pair_fingerprint_key(fp_a, fp_b, "motion_pair")
