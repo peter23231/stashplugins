@@ -1,0 +1,45 @@
+name: Scene Health
+description: Check videos for truncation, zero-filled tails and decoder errors. Open Scene Health under Settings → Tools.
+version: 0.0.1
+interface: raw
+exec:
+  - python3
+  - "{pluginDir}/backend.py"
+ui:
+  javascript:
+    - sceneHealth.js
+  css:
+    - sceneHealth.css
+settings:
+  discover:
+    displayName: Include unimported videos
+    description: Walk video library roots, respecting Stash exclude expressions. Disabled by default.
+    type: BOOLEAN
+  onImport:
+    displayName: Smart scan on scene creation
+    description: Check new scenes during import. May slow large imports.
+    type: BOOLEAN
+  workers:
+    displayName: Parallel files
+    description: 1 to 4, defaults to 1.
+    type: NUMBER
+  threads:
+    displayName: Decoder threads
+    description: 1 to 16 per decoder, defaults to 2.
+    type: NUMBER
+hooks:
+  - name: Check new scene
+    triggeredBy:
+      - Scene.Create.Post
+    defaultArgs:
+      mode: import
+tasks:
+  - name: Quick scan
+    defaultArgs:
+      mode: quick
+  - name: Smart scan
+    defaultArgs:
+      mode: smart
+  - name: Deep scan
+    defaultArgs:
+      mode: deep

@@ -1,0 +1,305 @@
+"""Stash raw plugin. Only scan paths supplied by Stash, never paths from UI arguments."""
+
+import concurrent.futures
+import contextlib
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+from scanner import LEVELS, Stopped, check
+
+DATA = Path(
+    os.environ.get("SCENE_HEALTH_DATA")
+    or Path(__file__).resolve().parents[1] / ".sceneHealth-data"
+)
+CONFIG = """{ configuration { plugins(include:["sceneHealth"])
+ general { stashes {path excludeVideo} videoExtensions excludes } } }"""
+SCENES = """query($page:Int!){findScenes(filter:{page:$page,per_page:200,sort:"id",direction:ASC}){
+ count scenes{id files{id path}}}}"""
+
+
+def client(conn):
+    host = conn.get("Host") or "127.0.0.1"
+    if host in ("0.0.0.0", "::", "[::]"):
+        host = "127.0.0.1"
+    url = f"{conn.get('Scheme') or 'http'}://{host}:{conn.get('Port') or 9999}/graphql"
+    headers = {"Content-Type": "application/json"}
+    cookie = conn.get("SessionCookie") or {}
+    if cookie.get("Value"):
+        headers["Cookie"] = f"{cookie['Name']}={cookie['Value']}"
+    elif os.getenv("STASH_API_KEY"):
+        headers["ApiKey"] = os.environ["STASH_API_KEY"]
+
+    def query(q, **variables):
+        body = json.dumps({"query": q, "variables": variables}).encode()
+        with urllib.request.urlopen(
+            urllib.request.Request(url, body, headers), timeout=60
+        ) as response:
+            result = json.load(response)
+        if result.get("errors"):
+            raise RuntimeError(result["errors"][0]["message"])
+        return result["data"]
+
+    return query
+
+
+def connect():
+    DATA.mkdir(mode=0o700, exist_ok=True, parents=True)
+    db = sqlite3.connect(DATA / "health.sqlite", timeout=20)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+      CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, scene TEXT, fid TEXT, stamp TEXT,
+        status TEXT DEFAULT 'unchecked', level TEXT, detail TEXT, at REAL, duration REAL, checked INTEGER);
+      CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT);
+    """)
+    return db
+
+
+def state(db, **values):
+    with db:
+        db.executemany(
+            "REPLACE INTO state VALUES(?,?)",
+            [(k, json.dumps(v)) for k, v in values.items()],
+        )
+
+
+def locked(handle):
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+
+
+def inventory(query, general, discover, scene, stop):
+    files = {}
+    page = 1
+    while True:
+        if stop():
+            raise Stopped()
+        if scene:
+            item = query(
+                "query($id:ID!){findScene(id:$id){id files{id path}}}", id=scene
+            )["findScene"]
+            scenes = [item] if item else []
+        else:
+            result = query(SCENES, page=page)["findScenes"]
+            scenes = result["scenes"]
+        for item in scenes:
+            for file in item["files"]:
+                files[file["path"]] = (str(item["id"]), str(file["id"]))
+        if scene or page * 200 >= result["count"]:
+            break
+        if not scenes:
+            raise RuntimeError("Stash returned an incomplete inventory")
+        page += 1
+    if discover and not scene:
+        extensions = {"." + e.lower().lstrip(".") for e in general["videoExtensions"]}
+        excludes = [re.compile(e) for e in general["excludes"] if e]
+
+        def fail(error):
+            raise error
+
+        for root in general["stashes"]:
+            if root["excludeVideo"]:
+                continue
+            for folder, dirs, names in os.walk(root["path"], onerror=fail):
+                if stop():
+                    raise Stopped()
+
+                def allowed(name, folder=folder):
+                    path = os.path.join(folder, name)
+                    return not os.path.islink(path) and not any(
+                        x.search(path) for x in excludes
+                    )
+
+                dirs[:] = [d for d in dirs if allowed(d)]
+                for name in names:
+                    if os.path.splitext(name)[1].lower() in extensions and allowed(
+                        name
+                    ):
+                        path = os.path.join(folder, name)
+                        if os.path.isfile(path):
+                            files.setdefault(path, (None, None))
+    return files
+
+
+def fingerprint(path):
+    try:
+        s = os.stat(path)
+        return f"{s.st_size}:{s.st_mtime_ns}:{s.st_ino}"
+    except OSError:
+        return None
+
+
+def scan(db, query, args, stop, gpu=False):
+    mode = args["mode"]
+    config = query(CONFIG)["configuration"]
+    settings = (config["plugins"] or {}).get("sceneHealth") or {}
+    scene = None
+    if mode == "import":
+        if not settings.get("onImport"):
+            return
+        scene = str(args["hookContext"]["id"])
+        mode = "smart"
+    workers = max(1, min(4, int(settings.get("workers") or 1)))
+    threads = max(1, min(16, int(settings.get("threads") or 2)))
+    state(db, message="Building inventory", done=0, total=0, cached=0)
+    files = inventory(query, config["general"], settings.get("discover"), scene, stop)
+    old = {
+        r["path"]: r for r in db.execute("SELECT path,stamp,status,level FROM files")
+    }
+    jobs = []
+    rows = []
+    for path, (sid, fid) in files.items():
+        if stop():
+            raise Stopped()
+        stamp = fingerprint(path)
+        prev = old.get(path)
+        same = prev and stamp and stamp == prev["stamp"]
+        cached = (
+            same
+            and prev["status"] != "unchecked"
+            and LEVELS.index(prev["level"]) >= LEVELS.index(mode)
+        )
+        if not cached or args.get("force"):
+            jobs.append((path, stamp))
+        rows.append((path, sid, fid, stamp))
+    with db:
+        if not scene:
+            db.executemany(
+                "DELETE FROM files WHERE path=?",
+                [(p,) for p in old.keys() - files.keys()],
+            )
+        db.executemany(
+            """INSERT INTO files(path,scene,fid,stamp) VALUES(?,?,?,?)
+          ON CONFLICT(path) DO UPDATE SET scene=excluded.scene,fid=excluded.fid""",
+            rows,
+        )
+        db.executemany(
+            """UPDATE files SET stamp=?,status='unchecked',level=NULL,detail=NULL,
+                        at=NULL,duration=NULL,checked=NULL WHERE path=?""",
+            [
+                (stamp, p)
+                for p, stamp in jobs
+                if not stamp or not old.get(p) or stamp != old[p]["stamp"]
+            ],
+        )
+    state(
+        db, message=f"Scanning · {mode}", total=len(jobs), cached=len(files) - len(jobs)
+    )
+
+    def work(job):
+        path, stamp = job
+        if stop():
+            raise Stopped()
+        try:
+            result = check(path, mode, threads, stop, gpu=gpu)
+            if stamp != fingerprint(path):
+                return {"status": "unchecked", "detail": "Changed during scan"}
+            return result
+        except Stopped:
+            raise
+        except Exception as exc:  # noqa: BLE001 - keep other files running
+            return {"status": "unchecked", "detail": str(exc)}
+
+    done = 0
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        for i in range(0, len(jobs), workers):
+            if stop():
+                raise Stopped()
+            batch = jobs[i : i + workers]
+            for (path, stamp), r in zip(batch, pool.map(work, batch)):
+                with db:
+                    db.execute(
+                        """UPDATE files SET status=?, level=?, detail=?, at=?, duration=?, checked=?
+                               WHERE path=? AND stamp IS ?""",
+                        (
+                            r["status"],
+                            mode,
+                            r["detail"],
+                            r.get("at"),
+                            r.get("duration"),
+                            int(time.time()),
+                            path,
+                            stamp,
+                        ),
+                    )
+                done += 1
+                state(db, done=done)
+    state(db, message=f"Finished · {mode}")
+    return f"Checked {done} files, reused {len(files) - done}"
+
+
+def report(db, args):
+    info = {r[0]: json.loads(r[1]) for r in db.execute("SELECT * FROM state")}
+    with (DATA / "scan.lock").open("a") as handle:
+        info["running"] = locked(handle)
+    counts = dict(db.execute("SELECT status,count(*) FROM files GROUP BY status"))
+    where = " WHERE instr(lower(path), lower(?))"
+    params = [str(args.get("search") or "")]
+    if args.get("status"):
+        where += " AND status=?"
+        params.append(args["status"])
+    total = db.execute("SELECT count(*) FROM files" + where, params).fetchone()[0]
+    rows = db.execute(
+        "SELECT * FROM files"
+        + where
+        + """ ORDER BY CASE status WHEN 'corrupted' THEN 0
+        WHEN 'suspicious' THEN 1 WHEN 'unchecked' THEN 2 ELSE 3 END, path LIMIT 50 OFFSET ?""",
+        params + [max(0, int(args.get("offset", 0)))],
+    )
+    return {
+        "info": info,
+        "counts": counts,
+        "total": total,
+        "rows": [dict(r) for r in rows],
+    }
+
+
+def handle(payload, *, query=None, gpu=False):
+    args = payload["args"]
+    mode = args["mode"]
+    cancel = DATA / "stop"
+    with contextlib.closing(connect()) as db:
+        if mode == "report":
+            return report(db, args)
+        if mode == "stop":
+            cancel.touch()
+            return "Stopping"
+        if mode not in (*LEVELS, "import"):
+            raise ValueError("Unknown action")
+        with (DATA / "scan.lock").open("a") as handle:
+            if locked(handle):
+                return "Scan already active"
+            cancel.unlink(missing_ok=True)
+            try:
+                return (
+                    scan(
+                        db,
+                        query or client(payload["server_connection"]),
+                        args,
+                        cancel.exists,
+                        gpu,
+                    )
+                    or "Skipped"
+                )
+            except Stopped:
+                state(db, message="Stopped · run again to resume")
+                return "Stopped"
+            except Exception as exc:
+                state(db, message=f"Failed · {exc}")
+                raise
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps({"output": handle(json.load(sys.stdin))}))
+    except Exception as exc:  # noqa: BLE001 - raw plugin error boundary
+        print(json.dumps({"error": str(exc)}))

@@ -1,0 +1,85 @@
+.sh-main {
+  max-width: 1350px;
+  margin: 2rem auto;
+  padding: 0 1.25rem 5rem;
+}
+.sh-main .sh-actions,
+.sh-main .sh-cards {
+  display: flex;
+  gap: 0.7rem;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0.85rem 0;
+}
+.sh-main .sh-cards button {
+  flex: 1;
+  background: #162431;
+  color: #eee;
+  text-transform: capitalize;
+  border: 1px solid #546773;
+  border-radius: 8px;
+  text-align: left;
+  padding: 0.65rem 1rem;
+}
+.sh-main .sh-cards button[aria-pressed="true"] {
+  border-color: #70d2ee;
+  box-shadow: inset 0 -3px #70d2ee;
+}
+.sh-cards strong,
+.sh-main small {
+  display: block;
+}
+.sh-cards strong {
+  font-size: 1.6rem;
+}
+.sh-main .sh-corrupted {
+  color: #ff929b !important;
+}
+.sh-main .sh-healthy {
+  color: #78ddb3 !important;
+}
+.sh-main .sh-suspicious {
+  color: #ffd17d !important;
+}
+.sh-main small {
+  opacity: 0.75;
+}
+.sh-main progress {
+  width: 100%;
+  accent-color: #70d2ee;
+}
+.sh-main input[type="search"] {
+  flex: 1;
+  min-width: 12rem;
+  border: 1px solid #637986;
+  background: #172533;
+  color: white;
+  padding: 0.45rem;
+  border-radius: 5px;
+}
+.sh-row {
+  display: grid;
+  grid-template-columns: 1fr 3.5fr 1.6fr;
+  gap: 1.25rem;
+  padding: 1rem 0;
+  border-bottom: 1px solid #51616c;
+  overflow-wrap: anywhere;
+}
+.sh-row b {
+  text-transform: capitalize;
+}
+.sh-row .sh-actions {
+  margin: 0;
+  align-content: start;
+}
+.sh-detail {
+  font-size: 0.9rem;
+  margin-top: 0.35rem;
+  white-space: pre-wrap;
+}
+@media (max-width: 760px) {
+  .sh-row {
+    grid-template-columns: 1fr;
+    gap: 0.5rem;
+  }
+}
