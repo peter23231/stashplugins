@@ -163,3 +163,166 @@ class BackendTest(unittest.TestCase):
             self.call("deep")
         self.assertFalse(self.call()["info"]["running"])
         self.assertEqual(self.call()["counts"], {"unchecked": 2})
+
+    def test_lease_and_stop(self):
+        import dispatch
+
+        root = str(self.path.parent)
+        self.assertTrue(self.call("claim", root=root)["idle"])
+        self.call("deep", desktop=root)
+        first = self.call("claim", root=root)
+        second = self.call("claim", root=root)
+        self.assertNotEqual(first["path"], second["path"])
+        self.assertTrue(self.call("claim", root=root)["idle"])
+        self.assertTrue(self.call("renew", root=root, token=first["token"])["accepted"])
+        self.assertEqual(self.call()["info"]["active"], 2)
+        self.assertEqual(self.call("smart"), "Scan already active")
+        with patch.object(dispatch.time, "time", return_value=9999999999):
+            reclaimed = self.call("claim", root=root)
+            self.assertNotIn(reclaimed["token"], [first["token"], second["token"]])
+        for job in [first, second]:
+            if job["path"] == reclaimed["path"]:
+                self.assertFalse(
+                    self.call("finish", root=root, token=job["token"], result={})[
+                        "accepted"
+                    ]
+                )
+        self.call("stop")
+        self.assertFalse(
+            self.call("renew", root=root, token=reclaimed["token"])["accepted"]
+        )
+        self.assertFalse(self.call()["info"]["running"])
+
+    def test_outdated_file(self):
+        root = str(self.path.parent)
+        self.call("claim", root=root)
+        self.call("smart", desktop=root)
+        job = self.call("claim", root=root)
+        Path(job["path"]).write_bytes(b"replacement")
+        self.call(
+            "finish",
+            root=root,
+            token=job["token"],
+            result={"status": "healthy", "detail": "ok"},
+        )
+        report = self.call()
+        self.assertEqual(report["counts"], {"unchecked": 2})
+        self.assertEqual(report["info"]["done"], 1)
+
+    def test_mapping(self):
+        import worker
+
+        root = self.path.parent
+        self.assertEqual(worker.local_path(root, "/media", "/media/a.mp4"), self.path)
+        (root / "link").symlink_to(__file__)
+        for name in ["/media/../test", "/media/link", "/media2/a.mp4"]:
+            with self.assertRaises(ValueError):
+                worker.local_path(root, "/media", name)
+
+    def test_worker_round_trip(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        import worker
+
+        root = self.path.parent
+        self.cfg["plugins"]["sceneHealth"]["discover"] = False
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=128x128",
+                "-t",
+                "2",
+                "-y",
+                self.path,
+            ],
+            check=True,
+        )
+        call = self.call
+        mapping = str(root)
+        finished = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                args = body["variables"]["a"]
+                result = call(**args)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps({"data": {"runPluginOperation": result}}).encode()
+                )
+                if args["mode"] == "finish":
+                    finished.set()
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = worker.Client(
+                    f"http://127.0.0.1:{server.server_port}", None, mapping, False
+                )
+                self.assertTrue(client("claim")["idle"])
+                self.call("deep", desktop=mapping)
+                slot = threading.Thread(
+                    target=worker.slot, args=(client, root, 2, finished), daemon=True
+                )
+                slot.start()
+                self.assertTrue(finished.wait(8))
+                slot.join(2)
+                report = self.call()
+                self.assertEqual(report["counts"], {"healthy": 1}, report)
+                self.assertFalse(report["info"]["running"])
+                self.assertEqual(report["info"]["done"], 1)
+                self.call("smart", desktop=mapping)
+                self.assertTrue(client("claim")["idle"])
+            finally:
+                finished.set()
+                server.shutdown()
+                thread.join()
+
+    def test_heartbeat_stops_active_decode(self):
+        import threading
+
+        import worker
+
+        root = str(self.path.parent)
+        self.call("claim", root=root)
+        self.call("deep", desktop=root)
+        job = self.call("claim", root=root)
+
+        def remote(mode, **args):
+            return self.call(mode, root=root, **args)
+
+        with patch.object(worker.time, "monotonic", side_effect=[0, 11, 11, 22]):
+            cancelled = worker.heartbeat(remote, job["token"], threading.Event())
+            self.assertFalse(cancelled())
+            self.call("stop")
+            with self.assertRaises(scanner.Stopped):
+                cancelled()
+
+    def test_scoped_worker(self):
+        import worker
+
+        folder = self.path.parent / "nested"
+        folder.mkdir()
+        file = folder / "a.mp4"
+        file.write_bytes(b"")
+        root = str(folder)
+        self.call("claim", root=root)
+        self.call("smart", desktop=root)
+        job = self.call("claim", root=root)
+        self.assertEqual(self.call()["info"]["outside"], 2)
+        desktop = self.path.parent / "desktop"
+        desktop.mkdir()
+        (desktop / "a.mp4").hardlink_to(file)
+        result = worker.run_job(job, desktop, root, 1, False, lambda: False)
+        self.assertEqual(result["status"], "corrupted")
+        self.call("finish", root=root, token=job["token"], result=result)
+        self.assertEqual(self.call()["counts"], {"corrupted": 1, "unchecked": 2})

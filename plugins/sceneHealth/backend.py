@@ -12,6 +12,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+import dispatch
 from scanner import LEVELS, Stopped, check
 
 DATA = Path(
@@ -58,15 +59,13 @@ def connect():
         status TEXT DEFAULT 'unchecked', level TEXT, detail TEXT, at REAL, duration REAL, checked INTEGER);
       CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT);
     """)
+    db.executescript(dispatch.SCHEMA)
     return db
 
 
 def state(db, **values):
     with db:
-        db.executemany(
-            "REPLACE INTO state VALUES(?,?)",
-            [(k, json.dumps(v)) for k, v in values.items()],
-        )
+        dispatch.update(db, **values)
 
 
 def locked(handle):
@@ -150,7 +149,7 @@ def scan(db, query, args, stop, gpu=False):
         mode = "smart"
     workers = max(1, min(4, int(settings.get("workers") or 1)))
     threads = max(1, min(16, int(settings.get("threads") or 2)))
-    state(db, message="Building inventory", done=0, total=0, cached=0)
+    state(db, message="Building inventory", done=0, total=0, cached=0, outside=0)
     files = inventory(query, config["general"], settings.get("discover"), scene, stop)
     old = {
         r["path"]: r for r in db.execute("SELECT path,stamp,status,level FROM files")
@@ -194,6 +193,9 @@ def scan(db, query, args, stop, gpu=False):
     state(
         db, message=f"Scanning · {mode}", total=len(jobs), cached=len(files) - len(jobs)
     )
+
+    if args.get("desktop") and not scene:
+        return dispatch.enqueue(db, args["desktop"], mode, jobs, stop)
 
     def work(job):
         path, stamp = job
@@ -241,6 +243,7 @@ def report(db, args):
     info = {r[0]: json.loads(r[1]) for r in db.execute("SELECT * FROM state")}
     with (DATA / "scan.lock").open("a") as handle:
         info["running"] = locked(handle)
+    dispatch.describe(db, info)
     counts = dict(db.execute("SELECT status,count(*) FROM files GROUP BY status"))
     where = " WHERE instr(lower(path), lower(?))"
     params = [str(args.get("search") or "")]
@@ -270,13 +273,16 @@ def handle(payload, *, query=None, gpu=False):
     with contextlib.closing(connect()) as db:
         if mode == "report":
             return report(db, args)
+        if mode in ("claim", "renew", "finish"):
+            return dispatch.operation(db, args, fingerprint)
         if mode == "stop":
             cancel.touch()
+            dispatch.stop_queue(db)
             return "Stopping"
         if mode not in (*LEVELS, "import"):
             raise ValueError("Unknown action")
         with (DATA / "scan.lock").open("a") as handle:
-            if locked(handle):
+            if locked(handle) or dispatch.current(db):
                 return "Scan already active"
             cancel.unlink(missing_ok=True)
             try:

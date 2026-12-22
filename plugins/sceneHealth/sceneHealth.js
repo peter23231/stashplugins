@@ -204,6 +204,7 @@
     const [status, setStatus] = useState("");
     const [search, setSearch] = useState("");
     const [offset, setOffset] = useState(0);
+    const [desktop, setDesktop] = useState("");
     const [force, setForce] = useState(false);
     const [report, setReport] = useState(null);
     const [error, setError] = useState("");
@@ -250,7 +251,7 @@
       try {
         const result = await gql(
           'mutation($a:Map){runPluginTask(plugin_id:"sceneHealth",description:"Scene Health",args_map:$a)}',
-          { a: { mode, force } },
+          { a: { mode, force, desktop } },
         );
         setNotice(
           "Submitted job #" + result.runPluginTask + " · see Stash tasks",
@@ -262,6 +263,9 @@
       }
     }
     const { info = {}, counts = {}, rows = [], total = 0 } = report || {};
+    const desktops = info.desktops || [];
+    const selected = info.running ? info.desktop || "" : desktop;
+    const offline = selected && !desktops.some((d) => d.root === selected);
     return h(
       "main",
       { className: "sh-main" },
@@ -274,11 +278,35 @@
       h(
         "div",
         { className: "sh-actions" },
+        h(
+          "label",
+          null,
+          "Run on ",
+          h(
+            "select",
+            {
+              className: "sh-target",
+              value: selected,
+              disabled: !!info.running,
+              onChange: (e) => setDesktop(e.target.value),
+            },
+            h("option", { value: "" }, "Stash server"),
+            ...desktops.map((d) =>
+              h(
+                "option",
+                { key: d.root, value: d.root },
+                "Desktop · " + d.root + (d.gpu ? " · GPU auto" : " · CPU"),
+              ),
+            ),
+            offline &&
+              h("option", { value: selected }, "Disconnected · " + selected),
+          ),
+        ),
         ...Object.entries(modes).map(([mode, title]) =>
           button(
             mode[0].toUpperCase() + mode.slice(1) + " scan",
             () => start(mode),
-            !!info.running || notice === "Submitting…",
+            !!info.running || !!offline || notice === "Submitting…",
             title,
           ),
         ),
@@ -302,7 +330,18 @@
         { "aria-live": "polite" },
         error || notice || info.message || "Run Smart scan to get started.",
         info.total > 0 ? " · " + info.done + " / " + info.total : "",
+        info.desktop ? " · " + info.active + " active" : "",
+        info.outside ? " · " + info.outside + " outside mount" : "",
         info.cached ? " · " + info.cached + " cached" : "",
+      ),
+      h(
+        "small",
+        null,
+        selected
+          ? "Desktop scans only files under " + selected + "."
+          : desktops.length
+            ? "Desktop available. Choose a mount to offload scanning."
+            : "No desktop connected. Start worker.py on your PC to scan there.",
       ),
       info.running &&
         h("progress", {
@@ -362,19 +401,21 @@
     );
   }
   api.register.route(route, Dashboard);
-  api.patch.before("SettingsToolsSection", (props) => [
-    {
-      ...props,
-      children: h(
-        api.React.Fragment,
-        null,
-        props.children,
-        h(
-          "a",
-          { href: route, className: "btn btn-primary my-2" },
-          "Scene Health",
-        ),
-      ),
-    },
-  ]);
+  api.patch.before("SettingsToolsSection", (props) => {
+    const Setting = api.components?.Setting;
+    const link = h(
+      "a",
+      { href: route, className: "btn btn-primary" },
+      "Scene Health",
+    );
+    const entry = Setting
+      ? h(Setting, { heading: link })
+      : h("div", { className: "p-3" }, link);
+    return [
+      {
+        ...props,
+        children: h(api.React.Fragment, null, props.children, entry),
+      },
+    ];
+  });
 })();

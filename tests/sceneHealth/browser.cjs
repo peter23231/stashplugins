@@ -29,7 +29,15 @@ const path = require("node:path");
             window.View = view;
           },
         },
-        patch: { before() {} },
+        components: {
+          Setting: ({ heading }) =>
+            React.createElement("section", null, heading),
+        },
+        patch: {
+          before(name, patch) {
+            window.tools = patch;
+          },
+        },
       };
       window.fetch = async (_, options) => {
         const { query, variables } = JSON.parse(options.body);
@@ -50,7 +58,7 @@ const path = require("node:path");
             : {
                 runPluginTask: "54",
                 runPluginOperation: {
-                  info: {},
+                  info: { desktops: [{ root: "/media", gpu: 1 }] },
                   total: rows.length,
                   counts: { corrupted: 1 },
                   rows,
@@ -61,9 +69,18 @@ const path = require("node:path");
     });
     await p.addStyleTag({ path: "plugins/sceneHealth/sceneHealth.css" });
     await p.addScriptTag({ path: "plugins/sceneHealth/sceneHealth.js" });
-    await p.evaluate(() =>
-      ReactDOM.createRoot(document.body).render(React.createElement(View)),
-    );
+    await p.evaluate(() => {
+      const tools = document.createElement("div");
+      tools.style.cssText = "display:flex;flex-direction:column;width:760px";
+      document.body.append(tools);
+      ReactDOM.createRoot(tools).render(window.tools({})[0].children);
+      ReactDOM.createRoot(
+        document.body.appendChild(document.createElement("div")),
+      ).render(React.createElement(View));
+    });
+    const link = p.locator("section a");
+    assert.equal(await link.getAttribute("href"), "/plugins/scene-health");
+    assert.ok((await link.boundingBox()).width < 200);
     await p.getByText("test.mp4", { exact: true }).waitFor();
     assert.equal(
       await p.getByText("Play near issue").getAttribute("href"),
@@ -73,10 +90,22 @@ const path = require("node:path");
     await p.getByText("Copy #88").waitFor();
     p.once("dialog", (dialog) => dialog.dismiss());
     await p.getByText("Tag Corrupted").click();
+    await p.locator(".sh-target").selectOption("/media");
     await p.getByText("Smart scan", { exact: true }).click();
     await p.getByText(/Submitted job/).waitFor();
     assert.equal(
-      await p.evaluate(() => calls.at(-1).variables.a.mode),
+      await p.evaluate(
+        () =>
+          calls.find((c) => c.variables.a?.mode === "smart").variables.a
+            .desktop,
+      ),
+      "/media",
+    );
+    assert.equal(
+      await p.evaluate(
+        () =>
+          calls.find((c) => c.variables.a?.mode === "smart").variables.a.mode,
+      ),
       "smart",
     );
     assert.equal(

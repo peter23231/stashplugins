@@ -83,3 +83,11 @@
     gap: 0.5rem;
   }
 }
+.sh-main .sh-target {
+  background: #172533;
+  color: white;
+  border: 1px solid #637986;
+  border-radius: 5px;
+  padding: 0.4rem;
+  max-width: 100%;
+}
