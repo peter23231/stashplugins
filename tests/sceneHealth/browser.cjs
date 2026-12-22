@@ -90,9 +90,18 @@ const path = require("node:path");
     await p.getByText("Copy #88").waitFor();
     p.once("dialog", (dialog) => dialog.dismiss());
     await p.getByText("Tag Corrupted").click();
-    await p.locator(".sh-target").selectOption("/media");
+    await p.getByLabel("Run on").selectOption("/media");
+    await p.getByLabel("Scan scope").selectOption("flagged");
     await p.getByText("Smart scan", { exact: true }).click();
     await p.getByText(/Submitted job/).waitFor();
+    assert.equal(
+      await p.evaluate(
+        () =>
+          calls.find((c) => c.variables.a?.mode === "smart").variables.a
+            .flagged,
+      ),
+      true,
+    );
     assert.equal(
       await p.evaluate(
         () =>

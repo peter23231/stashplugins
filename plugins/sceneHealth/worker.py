@@ -3,8 +3,12 @@
 import argparse
 import concurrent.futures
 import json
+import os
 import shutil
+import signal
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -115,6 +119,79 @@ def heartbeat(client, token, closing):
     return cancelled
 
 
+def check_one():
+    """Child process. A blocked stat/open/read must not block lease renewals."""
+    params = json.load(sys.stdin)
+    last = 0
+
+    def pulse():
+        nonlocal last
+        now = time.monotonic()
+        if now - last > 5:
+            print(flush=True)
+            last = now
+        return False
+
+    params["folder"] = Path(params["folder"])
+    result = run_job(**params, stop=pulse)
+    print(json.dumps(result), flush=True)
+
+
+def isolated_check(job, folder, root, threads, gpu, stop, smb=False, stall=90):
+    # No network credentials or lease tokens in the child input.
+    params = {
+        "job": {k: job.get(k) for k in ("path", "stamp", "level")},
+        "folder": str(folder),
+        "root": root,
+        "threads": threads,
+        "gpu": gpu,
+        "smb": smb,
+    }
+    with tempfile.TemporaryFile() as output:
+        proc = subprocess.Popen(
+            [sys.executable, "-B", __file__, "--check-one"],
+            start_new_session=True,
+            stdin=subprocess.PIPE,
+            stdout=output,
+            env={k: v for k, v in os.environ.items() if k != "STASH_API_KEY"},
+        )
+        try:
+            with proc.stdin:
+                proc.stdin.write(json.dumps(params).encode())
+            last = time.monotonic()
+            size = 0
+            while proc.poll() is None:
+                if stop():
+                    raise Stopped()
+                if output.tell() != size:
+                    size = output.tell()
+                    last = time.monotonic()
+                if time.monotonic() - last > stall:
+                    return {
+                        "status": "unchecked",
+                        "detail": "Desktop file access stalled. Retry on Stash server.",
+                    }
+                time.sleep(0.25)
+            if proc.returncode:
+                return {
+                    "status": "unchecked",
+                    "detail": f"Desktop check exited with code {proc.returncode}",
+                }
+            output.seek(0)
+            return json.load(output)
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    # A FUSE request can remain in kernel I/O until the mount responds.
+                    threading.Thread(target=proc.wait, daemon=True).start()
+
+
 def slot(client, folder, threads, closing, smb=False):
     device = folder.stat().st_dev
     while not closing.is_set():
@@ -127,7 +204,7 @@ def slot(client, folder, threads, closing, smb=False):
                 continue
             token = job["token"]
             print("Checking", job["level"], job["path"], flush=True)
-            result = run_job(
+            result = isolated_check(
                 job,
                 folder,
                 client.root,
@@ -237,4 +314,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--check-one"]:
+        check_one()
+    else:
+        main()

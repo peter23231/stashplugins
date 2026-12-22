@@ -167,7 +167,16 @@ def scan(db, query, args, stop, gpu=False):
             and prev["status"] != "unchecked"
             and LEVELS.index(prev["level"]) >= LEVELS.index(mode)
         )
-        if not cached or args.get("force"):
+        if args.get("flagged"):
+            # Retry findings without downgrading deeper checks or scanning
+            # the healthy library when a deeper level is selected.
+            if (
+                same
+                and prev["status"] in ("corrupted", "suspicious")
+                and LEVELS.index(prev["level"]) <= LEVELS.index(mode)
+            ):
+                jobs.append((path, stamp))
+        elif not cached or args.get("force"):
             jobs.append((path, stamp))
         rows.append((path, sid, fid, stamp))
     with db:
@@ -186,7 +195,7 @@ def scan(db, query, args, stop, gpu=False):
                         at=NULL,duration=NULL,checked=NULL WHERE path=?""",
             [
                 (stamp, p)
-                for p, stamp in jobs
+                for p, _, _, stamp in rows
                 if not stamp or not old.get(p) or stamp != old[p]["stamp"]
             ],
         )

@@ -65,6 +65,47 @@ class MediaTest(unittest.TestCase):
             r = scanner.check(self.source, mode)
             self.assertEqual(r["status"], "healthy", r)
 
+    def test_opaque_trailer(self):
+        file = self.root / "trailer.mp4"
+        file.write_bytes(self.source.read_bytes() + b"TAG junk" * 12)
+        self.assertEqual(scanner.check(file, "smart")["status"], "healthy")
+
+    def test_timestamp_warning(self):
+        import io
+
+        warning = b"[null @ 0xabc] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 10 >= 10\n"
+        self.assertEqual(
+            scanner.read_errors(io.BytesIO(warning * 100), 0), scanner.OUTPUT_WARNING
+        )
+        self.assertIn(
+            "Invalid NAL",
+            scanner.read_errors(io.BytesIO(warning * 100 + b"Invalid NAL"), 0),
+        )
+        self.assertNotEqual(
+            scanner.read_errors(io.BytesIO(warning), 1), scanner.OUTPUT_WARNING
+        )
+
+    def test_isolation(self):
+        import worker
+
+        job = {
+            "path": "/media/valid.mp4",
+            "stamp": backend.fingerprint(self.source),
+            "level": "smart",
+        }
+        result = worker.isolated_check(
+            job, self.root, "/media", 1, False, lambda: False, stall=0
+        )
+        self.assertEqual(result["status"], "unchecked")
+        self.assertIn("stalled", result["detail"])
+        job["level"] = "quick"
+        self.assertEqual(
+            worker.isolated_check(job, self.root, "/media", 1, False, lambda: False)[
+                "status"
+            ],
+            "healthy",
+        )
+
     def test_bad_tail(self):
         self.assertEqual(scanner.check(self.cut, "quick")["status"], "corrupted")
         missing = self.source.stat().st_size - self.cut.stat().st_size
@@ -163,6 +204,25 @@ class BackendTest(unittest.TestCase):
             self.call("deep")
         self.assertFalse(self.call()["info"]["running"])
         self.assertEqual(self.call()["counts"], {"unchecked": 2})
+
+    def test_flagged_filter(self):
+        with patch.object(
+            backend,
+            "check",
+            side_effect=[
+                {"status": "suspicious", "detail": "warning"},
+                {"status": "healthy", "detail": "ok"},
+            ],
+        ):
+            self.call("smart")
+        with patch.object(
+            backend, "check", return_value={"status": "healthy", "detail": "ok"}
+        ) as check:
+            self.call("quick", flagged=True)
+            self.assertFalse(check.called)
+            self.call("deep", flagged=True)
+            check.assert_called_once()
+            self.assertEqual(self.call()["counts"], {"healthy": 2})
 
     def test_lease_and_stop(self):
         import dispatch

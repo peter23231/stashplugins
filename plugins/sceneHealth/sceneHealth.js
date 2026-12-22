@@ -205,7 +205,8 @@
     const [search, setSearch] = useState("");
     const [offset, setOffset] = useState(0);
     const [desktop, setDesktop] = useState("");
-    const [force, setForce] = useState(false);
+    const [scope, setScope] = useState("resume");
+    const force = scope === "all";
     const [report, setReport] = useState(null);
     const [error, setError] = useState("");
     const [notice, setNotice] = useState("");
@@ -251,12 +252,12 @@
       try {
         const result = await gql(
           'mutation($a:Map){runPluginTask(plugin_id:"sceneHealth",description:"Scene Health",args_map:$a)}',
-          { a: { mode, force, desktop } },
+          { a: { mode, force, desktop, flagged: scope === "flagged" } },
         );
         setNotice(
           "Submitted job #" + result.runPluginTask + " · see Stash tasks",
         );
-        setForce(false);
+        setScope("resume");
         setRefresh((v) => v + 1);
       } catch (e) {
         setNotice(e.message);
@@ -317,12 +318,18 @@
           : h(
               "label",
               null,
-              h("input", {
-                type: "checkbox",
-                checked: force,
-                onChange: (e) => setForce(e.target.checked),
-              }),
-              " Recheck cached files",
+              "Scan scope ",
+              h(
+                "select",
+                {
+                  className: "sh-target",
+                  value: scope,
+                  onChange: (e) => setScope(e.target.value),
+                },
+                h("option", { value: "resume" }, "Resume / scan new files"),
+                h("option", { value: "flagged" }, "Recheck flagged only"),
+                h("option", { value: "all" }, "Recheck all files"),
+              ),
             ),
       ),
       h(
@@ -345,6 +352,12 @@
             ? "Desktop available. Choose a mount to offload scanning."
             : "No desktop connected. Start worker.py on your PC to scan there.",
       ),
+      scope === "flagged" &&
+        h(
+          "small",
+          null,
+          "Rechecks corrupted and suspicious files only. Deeper results are preserved.",
+        ),
       !info.running &&
         counts.unchecked > 0 &&
         h(

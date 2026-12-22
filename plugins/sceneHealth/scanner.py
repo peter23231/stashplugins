@@ -20,6 +20,32 @@ DAMAGE = re.compile(
 )
 
 
+# A null muxer can complain about reordered output timestamps even when the
+# decoder delivered every frame. Do not suppress input or decoder errors.
+NULL_DTS = re.compile(
+    r"^\[null @ [^]]+\] Application provided invalid, non monotonically increasing dts "
+    r"to muxer in stream \d+: -?\d+ >= -?\d+$",
+    re.IGNORECASE,
+)
+
+
+def read_errors(stream, code):
+    """Discard only null-muxer timestamp noise from a successful decode."""
+    if code:
+        return stream.read(4096).decode(errors="replace")
+    warnings = False
+    while raw := stream.readline(4096):
+        line = raw.decode(errors="replace")
+        if NULL_DTS.fullmatch(line.strip()):
+            warnings = True
+            continue
+        return line + stream.read(4096).decode(errors="replace")
+    return OUTPUT_WARNING if warnings else ""
+
+
+OUTPUT_WARNING = "Output timestamp warning only"
+
+
 class Stopped(Exception):
     pass
 
@@ -50,7 +76,7 @@ def run(cmd, timeout, stop):
         return (
             proc.returncode,
             out.read().decode(errors="replace"),
-            err.read(4096).decode(errors="replace"),
+            read_errors(err, proc.returncode),
         )
 
 
@@ -81,6 +107,10 @@ def container_issue(path, size, smart):
             if length < f.tell() - start:
                 break
             if start + length > size:
+                # Opaque trailers (including tags and padding) can resemble an
+                # enormous box. Only diagnose overruns of recognized boxes.
+                if kind not in (b"ftyp", b"moov", b"mdat", b"moof"):
+                    break
                 return f"Truncated MP4 box {kind.decode('ascii', 'replace')} · missing {start + length - size:,} bytes"
             f.seek(start + length)
 
@@ -140,6 +170,7 @@ def check(path, level, threads=2, stop=lambda: False, gpu=False):
             if deep or duration <= 20
             else [0, duration * 0.25, duration * 0.5, duration * 0.75, duration - 5]
         )
+        timestamp_warning = False
         for start in windows:
             if stop():
                 raise Stopped()
@@ -147,7 +178,7 @@ def check(path, level, threads=2, stop=lambda: False, gpu=False):
                 "ffmpeg",
                 "-nostdin",
                 "-v",
-                "error",
+                "repeat+error",
                 "-xerror",
                 "-threads",
                 str(threads),
@@ -161,6 +192,9 @@ def check(path, level, threads=2, stop=lambda: False, gpu=False):
                 cmd += ["-t", "5"]
             cmd += ["-progress", "pipe:1", "-nostats", "-f", "null", "-"]
             code, progress, err = run(cmd, max(300, duration * 3) if deep else 90, stop)
+            if not code and err == OUTPUT_WARNING:
+                timestamp_warning = True
+                err = ""
             if gpu and (code or err):
                 return check(path, level, threads, stop, False)
             times = re.findall(r"out_time_us=(\d+)", progress)
@@ -190,6 +224,9 @@ def check(path, level, threads=2, stop=lambda: False, gpu=False):
                 )
         if issue:
             return finish("corrupted" if truncated else "suspicious", issue)
-        return finish("healthy", "Full decode" if deep else "Sampled decode")
+        detail = "Full decode" if deep else "Sampled decode"
+        if timestamp_warning:
+            detail += " · output timestamp warning only"
+        return finish("healthy", detail)
     except (OSError, ValueError) as exc:
         return finish("unchecked", str(exc))
