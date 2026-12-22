@@ -1,4 +1,4 @@
-# Scene Health 0.0.2
+# Scene Health 0.0.3
 
 Extract the sceneHealth directory into the Stash plugins directory, reload plugins and refresh your browser. Open **Settings → Tools → Scene Health** or visit `/plugins/scene-health`. Requires Linux, Python 3.10+ with SQLite, ffmpeg and ffprobe in PATH. The plugin needs write access to a private sibling directory named `.sceneHealth-data`. Set SCENE_HEALTH_DATA to change it. Use local persistent storage with working SQLite and file locks. Stash supplies its session cookie for GraphQL. STASH_API_KEY is an optional environment fallback.
 
@@ -20,27 +20,32 @@ Play opens the default scene file ten seconds before the estimated issue where a
 
 ## Remote desktop worker
 
-Upgrade both the Stash plugin and the desktop copy to 0.0.2. Keep the existing private data directory for cached checks. No inbound desktop port or additional service is required. Use only a trusted Stash instance. Anyone with access to plugin operations can participate in its queue.
+Upgrade both the Stash plugin and the desktop copy to 0.0.3. Keep the existing private data directory for cached checks. No inbound desktop port or additional service is required. Use only a trusted Stash instance. Anyone with access to plugin operations can participate in its queue.
 
-1. Mount the same media share on the desktop, preferably read-only. Verify a file under Stash’s `/media` has the same relative path under the desktop mount. A browser or Dolphin SMB URL is insufficient.
-2. From the extracted sceneHealth directory on Linux, set STASH_URL and, if required, STASH_API_KEY. Use the final HTTPS URL without a redirect. The example prompts for the key without storing it in shell history.
-3. Start the worker. The mount below is an example. Select a narrower matching folder on both sides to limit the scan.
+1. Mount the same media share on the desktop, preferably read-only. Verify a file under Stash’s `/media` has the same relative path under the desktop mount. On KDE Plasma with KIOFuse and qdbus6, you can pass `--folder smb://server/share/` directly. Sign in through Dolphin first if required. Run the worker in your desktop session. Other environments require a mounted directory.
+2. Create `~/.config/sceneHealth/config.ini` (or use the same relative path under XDG_CONFIG_HOME) with permissions 0600. Use the final HTTPS URL. Leave api_key blank for an unauthenticated instance.
+
+```ini
+[stash]
+url = https://stash.example.org
+api_key = replace-with-your-key
+```
+
+The worker and scheduled submissions share this file. The file takes precedence. STASH_URL and STASH_API_KEY are used only when the file is absent.
+
+3. Start the worker from the extracted sceneHealth folder. Adjust both paths to match your library.
 
 ```bash
-export STASH_URL=https://stash.example.org
-read -rsp 'Stash API key: ' STASH_API_KEY
-echo
-export STASH_API_KEY
 python3 worker.py --root /media --folder /mnt/nas/media --gpu --workers 1
 ```
 
 4. Open Scene Health. Select **Run on → Desktop** and choose Quick, Smart or Deep. The default remains Stash server. GPU auto requests hardware acceleration and can fall back to CPU. Multiple workers serving the same server root share the queue. Use one to four concurrent slots per PC.
-5. The Stash task finishes after inventory and queue creation. Watch the Scene Health dashboard for actual completion. Completed results use the same cache as server scans. The worker reads the mounted files and sends findings, not media, to Stash. Desktop mapping checks size and modification time with 1 ms tolerance. Mismatches appear as unchecked. Scan roots outside the chosen desktop mapping are excluded from desktop work.
+5. The Stash task finishes after inventory and queue creation. Watch the Scene Health dashboard for actual completion. Completed results use the same cache as server scans. The worker reads the mounted files and sends findings, not media, to Stash. Desktop mapping checks size and modification time with 1 ms tolerance. For SMB URLs where KDE reports whole seconds, the worker compares the exact second after truncation. The server still verifies its original full-precision fingerprint. Mismatches appear as unchecked. Scan roots outside the chosen desktop mapping are excluded from desktop work.
 6. Ctrl+C disconnects the desktop. Restart it with the same mapping to resume. In-flight checks become available again after a 90-second lease expires. **Stop** in Scene Health clears pending jobs, keeps completed results and cancels active decodes at their next heartbeat. Only one scan can run at once. A disconnected queue waits for reconnection or Stop. Use the dashboard to start desktop work. Scheduled submissions and import hooks still run on the server.
 
 ## Scheduling and independent desktop use
 
-To schedule a Stash task, supply STASH_URL and, if required, STASH_API_KEY in a protected environment. Run the following command with a timer or cron. The server performs the scan.
+Scheduled tasks use the same private config file. Run the following command with a timer or cron. The server performs the scan.
 
 ```sh
 python3 desktop.py --submit --mode smart

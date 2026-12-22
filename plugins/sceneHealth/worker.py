@@ -3,42 +3,26 @@
 import argparse
 import concurrent.futures
 import json
-import os
 import shutil
+import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+import stash_config
 from scanner import LEVELS, Stopped, check
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
+class AuthenticationError(Exception):
+    pass
 
 
 class Client:
     def __init__(self, url, key, root, gpu):
-        endpoint = urlsplit(url)
-        if (
-            endpoint.scheme not in ("http", "https")
-            or not endpoint.hostname
-            or endpoint.username
-        ):
-            raise ValueError("Set STASH_URL to the Stash base URL")
-        if (
-            endpoint.scheme == "http"
-            and endpoint.hostname not in ("localhost", "127.0.0.1", "::1")
-            and key
-        ):
-            raise ValueError("Use HTTPS or a local tunnel when sending a Stash key")
-        self.url = url.rstrip("/") + "/graphql"
-        self.headers = {"Content-Type": "application/json"}
-        if key:
-            self.headers["ApiKey"] = key
-        self.opener = urllib.request.build_opener(NoRedirect())
+        self.url, self.headers, self.opener = stash_config.connection(url, key)
         self.root = root
         self.gpu = gpu
 
@@ -52,8 +36,15 @@ class Client:
         req = urllib.request.Request(
             self.url, json.dumps(payload).encode(), self.headers
         )
-        with self.opener.open(req, timeout=12) as response:
-            body = json.load(response)
+        try:
+            with self.opener.open(req, timeout=12) as response:
+                body = json.load(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise AuthenticationError(
+                    f"Stash rejected the worker (HTTP {exc.code}). Check url and api_key in sceneHealth/config.ini."
+                ) from None
+            raise
         if body.get("errors"):
             raise RuntimeError(body["errors"][0]["message"])
         data = body["data"]["runPluginOperation"]
@@ -72,15 +63,23 @@ def local_path(folder, root, path):
     return candidate
 
 
-def run_job(job, folder, root, threads, gpu, stop):
+def run_job(job, folder, root, threads, gpu, stop, *, smb=False):
     try:
         path = local_path(folder, root, job["path"])
         s = path.stat()
         if not job["stamp"] or job["level"] not in LEVELS:
             raise ValueError("Missing server file or scan level")
         size, mtime, _ = map(int, job["stamp"].split(":"))
-        if size != s.st_size or abs(mtime - s.st_mtime_ns) > 1_000_000:
-            raise ValueError("Desktop size or modification time differs from Stash")
+        if size != s.st_size:
+            raise ValueError("Desktop file size differs from Stash")
+        # KIOFuse exposes SMB mtimes truncated to seconds. Require the exact
+        # truncated value, not a wider tolerance that crosses second boundaries.
+        if smb and s.st_mtime_ns % 1_000_000_000 == 0:
+            matches = mtime // 1_000_000_000 == s.st_mtime_ns // 1_000_000_000
+        else:
+            matches = abs(mtime - s.st_mtime_ns) <= 1_000_000
+        if not matches:
+            raise ValueError("Desktop modification time differs from Stash")
         result = check(path, job["level"], threads, stop, gpu=gpu)
         after = path.stat()
         if (s.st_size, s.st_mtime_ns, s.st_ino) != (
@@ -116,7 +115,7 @@ def heartbeat(client, token, closing):
     return cancelled
 
 
-def slot(client, folder, threads, closing):
+def slot(client, folder, threads, closing, smb=False):
     device = folder.stat().st_dev
     while not closing.is_set():
         try:
@@ -135,6 +134,7 @@ def slot(client, folder, threads, closing):
                 threads,
                 client.gpu,
                 heartbeat(client, token, closing),
+                smb=smb,
             )
             if closing.is_set():
                 break
@@ -147,11 +147,48 @@ def slot(client, folder, threads, closing):
             closing.wait(10)
 
 
+def resolve_folder(value):
+    """Keep SMB URLs intact until KDE resolves them to a local FUSE path."""
+    if "://" not in value:
+        return Path(value).expanduser().resolve(strict=True)
+    url = urlsplit(value)
+    if url.scheme != "smb" or not url.hostname or not url.path.strip("/"):
+        raise ValueError("Use a local directory or smb://server/share/")
+    if url.username is not None or url.password is not None:
+        raise ValueError("Sign in using Dolphin instead of embedding SMB credentials")
+    tool = shutil.which("qdbus6") or shutil.which("qdbus")
+    if not tool:
+        raise ValueError(
+            "SMB URLs need KDE KIOFuse and qdbus6. Alternatively pass a mounted directory."
+        )
+    try:
+        mounted = subprocess.run(
+            [
+                tool,
+                "org.kde.KIOFuse",
+                "/org/kde/KIOFuse",
+                "org.kde.KIOFuse.VFS.mountUrl",
+                value,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(
+            "KIOFuse could not mount the share. Open it in Dolphin, sign in and retry."
+        ) from exc
+    if not Path(mounted).is_absolute():
+        raise ValueError("KIOFuse did not return a local path")
+    return Path(mounted).resolve(strict=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, help="Server path, e.g. /media")
     parser.add_argument(
-        "--folder", type=Path, required=True, help="Matching local mount"
+        "--folder", required=True, help="Local directory or KDE smb://server/share/"
     )
     parser.add_argument("--gpu", action="store_true")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=1)
@@ -159,28 +196,31 @@ def main():
     args = parser.parse_args()
     if not all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe")):
         parser.error("Install ffmpeg and ffprobe first")
-    folder = args.folder.resolve()
-    root = PurePosixPath(args.root)
-    if (
-        not folder.is_dir()
-        or folder == Path("/")
-        or not root.is_absolute()
-        or ".." in root.parts
-    ):
-        parser.error("Map an absolute Stash root to a local media directory")
-    if not any(folder.iterdir()):
-        parser.error("The mapped folder is empty. Check that the share is mounted.")
     try:
-        client = Client(
-            os.getenv("STASH_URL", ""), os.getenv("STASH_API_KEY"), str(root), args.gpu
-        )
+        folder = resolve_folder(args.folder)
+        if not folder.is_dir() or not any(folder.iterdir()):
+            parser.error("The mapped folder is missing or empty. Check the share.")
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    root = PurePosixPath(args.root)
+    if folder == Path("/") or not root.is_absolute() or ".." in root.parts:
+        parser.error("Map an absolute Stash root to a local media directory")
+    try:
+        client = Client(*stash_config.load(), str(root), args.gpu)
     except ValueError as exc:
         parser.error(str(exc))
     print(f"Desktop worker · {root} → {folder} · Ctrl+C to stop", flush=True)
     closing = threading.Event()
     with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
         slots = [
-            pool.submit(slot, client, folder, args.threads, closing)
+            pool.submit(
+                slot,
+                client,
+                folder,
+                args.threads,
+                closing,
+                args.folder.lower().startswith("smb://"),
+            )
             for _ in range(args.workers)
         ]
         try:
@@ -188,6 +228,8 @@ def main():
                 for future in slots:
                     if future.done():
                         future.result()
+        except AuthenticationError as exc:
+            parser.error(str(exc))
         except KeyboardInterrupt:
             pass
         finally:

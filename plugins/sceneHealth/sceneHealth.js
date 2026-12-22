@@ -329,7 +329,9 @@
         "p",
         { "aria-live": "polite" },
         error || notice || info.message || "Run Smart scan to get started.",
-        info.total > 0 ? " · " + info.done + " / " + info.total : "",
+        info.total > 0
+          ? " · " + info.done + " / " + info.total + " processed"
+          : "",
         info.desktop ? " · " + info.active + " active" : "",
         info.outside ? " · " + info.outside + " outside mount" : "",
         info.cached ? " · " + info.cached + " cached" : "",
@@ -343,6 +345,14 @@
             ? "Desktop available. Choose a mount to offload scanning."
             : "No desktop connected. Start worker.py on your PC to scan there.",
       ),
+      !info.running &&
+        counts.unchecked > 0 &&
+        h(
+          "p",
+          { className: "sh-suspicious" },
+          counts.unchecked +
+            " files still need checks. Select Unchecked for reasons. Run the same scan again to retry without rechecking cached files.",
+        ),
       info.running &&
         h("progress", {
           max: info.total || 1,

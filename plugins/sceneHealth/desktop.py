@@ -10,20 +10,18 @@ import urllib.request
 from pathlib import Path
 
 import backend
+import stash_config
 from scanner import LEVELS
 
 
 def enqueue(mode):
-    url = os.environ["STASH_URL"].rstrip("/") + "/graphql"
+    url, headers, opener = stash_config.connection(*stash_config.load())
     payload = {
         "query": 'mutation($a:Map){runPluginTask(plugin_id:"sceneHealth",description:"Scene Health",args_map:$a)}',
         "variables": {"a": {"mode": mode}},
     }
-    headers = {"Content-Type": "application/json"}
-    if os.getenv("STASH_API_KEY"):
-        headers["ApiKey"] = os.environ["STASH_API_KEY"]
     request = urllib.request.Request(url, json.dumps(payload).encode(), headers)
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with opener.open(request, timeout=30) as response:
         result = json.load(response)
     if result.get("errors"):
         raise RuntimeError(result["errors"])
@@ -36,7 +34,7 @@ def main():
     target.add_argument(
         "--submit",
         action="store_true",
-        help="Queue on Stash using STASH_URL and optional STASH_API_KEY",
+        help="Queue on Stash using the Scene Health config file",
     )
     target.add_argument(
         "--folder", type=Path, help="Scan locally and print one JSON record per video"
@@ -53,7 +51,10 @@ def main():
     if args.submit:
         if args.gpu:
             parser.error("--gpu is for local scans")
-        return enqueue(args.mode)
+        try:
+            return enqueue(args.mode)
+        except ValueError as exc:
+            parser.error(str(exc))
     root = args.folder.resolve(strict=True)
     if not root.is_dir():
         parser.error("Expected a directory")

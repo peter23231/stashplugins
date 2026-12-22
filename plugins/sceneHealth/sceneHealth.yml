@@ -1,6 +1,6 @@
 name: Scene Health
 description: Check videos for truncation, zero-filled tails and decoder errors. Open Scene Health under Settings → Tools.
-version: 0.0.2
+version: 0.0.3
 interface: raw
 exec:
   - python3

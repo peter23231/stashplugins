@@ -326,3 +326,109 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(result["status"], "corrupted")
         self.call("finish", root=root, token=job["token"], result=result)
         self.assertEqual(self.call()["counts"], {"corrupted": 1, "unchecked": 2})
+
+    def test_worker_smb_mapping(self):
+        import worker
+
+        folder = self.path.parent
+        self.assertEqual(worker.resolve_folder(str(folder)), folder)
+        with (
+            patch.object(worker.shutil, "which", return_value="qdbus6"),
+            patch.object(worker.subprocess, "run") as run,
+        ):
+            run.return_value.stdout = str(folder) + "\n"
+            url = "smb://example.org/videos/Some%20Files/"
+            self.assertEqual(worker.resolve_folder(url), folder)
+            self.assertEqual(run.call_args.args[0][-1], url)
+            for bad in [
+                "smb://user@example.org/videos",
+                "smb://example.org/",
+                "ftp://example.org/media",
+            ]:
+                with self.assertRaises(ValueError):
+                    worker.resolve_folder(bad)
+            self.assertEqual(run.call_count, 1)
+
+
+class DesktopConfigTest(unittest.TestCase):
+    def test_config_precedes_environment(self):
+        import os
+
+        import stash_config
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": temp}, clear=True),
+        ):
+            cfg = Path(temp) / "sceneHealth" / "config.ini"
+            cfg.parent.mkdir()
+            with self.assertRaises(ValueError):
+                stash_config.load()
+            cfg.write_text(
+                "[stash]\nurl=https://stash.example.org/\napi_key=synthetic%test\n"
+            )
+            self.assertEqual(
+                stash_config.load(), ("https://stash.example.org", "synthetic%test")
+            )
+            os.environ["STASH_URL"] = "https://other.example.org"
+            for key in ("", "stale"):
+                os.environ["STASH_API_KEY"] = key
+                self.assertEqual(
+                    stash_config.load(), ("https://stash.example.org", "synthetic%test")
+                )
+            cfg.unlink()
+            self.assertEqual(
+                stash_config.load(), ("https://other.example.org", "stale")
+            )
+
+    def test_auth_failure(self):
+        import urllib.error
+
+        import worker
+
+        client = worker.Client("https://stash.example.org", "synthetic", "/media", True)
+        with (
+            patch.object(
+                client.opener,
+                "open",
+                side_effect=urllib.error.HTTPError("", 401, "denied", {}, None),
+            ),
+            self.assertRaises(worker.AuthenticationError),
+        ):
+            client("claim")
+
+
+class SMBTimeTest(unittest.TestCase):
+    def test_smb_truncation(self):
+        import os
+
+        import worker
+
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            file = folder / "clip.mp4"
+            file.write_bytes(b"test")
+            sec = 1700000000000000000
+            os.utime(file, ns=(sec, sec))
+
+            def verify(mtime, size=4, smb=True):
+                job = {
+                    "level": "smart",
+                    "path": "/media/clip.mp4",
+                    "stamp": f"{size}:{mtime}:123",
+                }
+                return worker.run_job(
+                    job, folder, "/media", 2, False, lambda: False, smb=smb
+                )["status"]
+
+            with patch.object(
+                worker, "check", return_value={"status": "healthy"}
+            ) as decode:
+                self.assertEqual(verify(sec + 999999999), "healthy")
+                self.assertEqual(verify(sec + 999999999, smb=False), "unchecked")
+                self.assertEqual(verify(sec - 1), "unchecked")
+                self.assertEqual(verify(sec + 1000000000), "unchecked")
+                self.assertEqual(verify(sec, size=3), "unchecked")
+                os.utime(file, ns=(sec, sec + 10000000))
+                self.assertEqual(verify(sec + 80000000), "unchecked")
+                decode.assert_called_once()
