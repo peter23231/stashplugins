@@ -97,3 +97,43 @@
   background: #162431;
   color: #ebf6ff;
 }
+.sh-main .sh-impact-options {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-bottom: 1rem;
+}
+.sh-impact-options button {
+  background: #162431;
+  border: 1px solid #546773;
+  border-radius: 6px;
+  text-transform: capitalize;
+  padding: 0.4rem 0.75rem;
+}
+.sh-impact-options button[aria-pressed="true"] {
+  border-color: currentColor;
+  box-shadow: inset 0 -2px currentColor;
+}
+.sh-main .sh-minor {
+  color: #8dd5ff;
+}
+.sh-main .sh-degraded {
+  color: #ffc077;
+}
+.sh-main .sh-severe {
+  color: #ff8996;
+}
+.sh-recovery {
+  margin: 0.5rem 0;
+}
+.sh-recovery strong {
+  text-transform: capitalize;
+}
+.sh-row summary {
+  cursor: pointer;
+}
+.sh-row details {
+  font-size: 0.9rem;
+  margin: 0.3rem 0;
+}

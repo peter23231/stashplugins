@@ -100,7 +100,7 @@ def main():
     print(result, file=sys.stderr)
     with contextlib.closing(backend.connect()) as db:
         for row in db.execute("SELECT * FROM files ORDER BY path"):
-            print(json.dumps(dict(row)))
+            print(json.dumps(backend.public_row(row)))
 
 
 if __name__ == "__main__":

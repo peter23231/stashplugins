@@ -118,6 +118,42 @@ class MediaTest(unittest.TestCase):
                 self.assertIsNotNone(r["at"], r)
                 self.assertGreater(r["at"], 15, r)
 
+    def test_motion_after_error(self):
+        finding = scanner.check(self.middle, "deep")
+        self.assertTrue(finding["playback"]["samples"][-1]["ok"])
+        self.assertIsNotNone(finding["playback"]["continuous"])
+        self.assertIsNone(scanner.check(self.cut, "deep")["playback"]["continuous"])
+
+    def test_recovery_patterns(self):
+        def assess(crossing, later):
+            with patch.object(
+                scanner,
+                "playback_window",
+                side_effect=[(crossing, True)]
+                + [([good] * 10, not good) for good in later],
+            ):
+                return scanner.assess_playback(
+                    "synthetic", 10, 200, True, 2, lambda: False, "deep"
+                )
+
+        resumed = assess([True] * 10 + [False] * 8 + [True] * 32, [True] * 5)
+        self.assertEqual(resumed["outcome"], "resumed")
+        self.assertEqual(resumed["continuous"], 14)
+        self.assertEqual(resumed["impact"], "degraded")
+        seek = assess([True] * 10 + [False] * 40, [True] * 5)
+        self.assertIsNone(seek["continuous"])
+        self.assertEqual(seek["seek"], 30)
+        self.assertEqual(seek["outcome"], "seek")
+        recurring = assess([True] * 50, [True, False, False, False, True])
+        self.assertEqual(recurring["impact"], "severe")
+        self.assertEqual(recurring["outcome"], "recurring")
+        self.assertEqual(assess([False] * 50, [False] * 5)["outcome"], "none")
+        self.assertEqual(assess([True] * 50, [True] * 5)["impact"], "minor")
+
+    def test_audio_alone_is_not_recovery(self):
+        packets = "#tb 0: 1/2\n#tb 1: 1/2\n0,0,0,1,4,0\n1,0,0,1,4,0\n1,1,1,1,4,0\n"
+        self.assertEqual(scanner.sample_coverage(packets, 1, True), [True, False])
+
     def test_middle(self):
         self.assertEqual(scanner.check(self.middle, "deep")["status"], "corrupted")
 
@@ -204,6 +240,57 @@ class BackendTest(unittest.TestCase):
             self.call("deep")
         self.assertFalse(self.call()["info"]["running"])
         self.assertEqual(self.call()["counts"], {"unchecked": 2})
+
+    def test_remote_recovery_and_severity_scope(self):
+        root = str(self.path.parent)
+        self.call("claim", root=root)
+        self.call("deep", desktop=root)
+        evidence = {
+            "impact": "degraded",
+            "outcome": "resumed",
+            "continuous": 13.2,
+            "samples": [{"at": 30, "ok": True, "errors": False}],
+        }
+        for i in range(2):
+            job = self.call("claim", root=root)
+            finding = {
+                "status": "corrupted",
+                "detail": "fault",
+                "playback": evidence if not i else None,
+            }
+            self.call("finish", root=root, token=job["token"], result=finding)
+        report = self.call(status="degraded")
+        self.assertEqual(report["total"], 1)
+        self.assertEqual(report["counts"], {"corrupted": 2})
+        self.assertEqual(report["impacts"], {"degraded": 1})
+        self.assertEqual(report["rows"][0]["playback"], evidence)
+        with patch.object(
+            backend, "check", return_value={"status": "healthy", "detail": "ok"}
+        ) as check:
+            self.call("category", category="degraded", level="deep")
+            check.assert_called_once()
+            self.assertEqual(self.call()["impacts"], {})
+        with patch.object(
+            backend, "check", return_value=finding | {"playback": evidence}
+        ):
+            self.call("category", category="corrupted", level="deep")
+            self.assertEqual(self.call()["impacts"], {"degraded": 1})
+
+    def test_legacy_migration(self):
+        import sqlite3
+
+        backend.DATA.mkdir()
+        db = sqlite3.connect(backend.DATA / "health.sqlite")
+        db.execute(
+            "CREATE TABLE files(path TEXT PRIMARY KEY,scene TEXT,fid TEXT,stamp TEXT,status TEXT,level TEXT,detail TEXT,at REAL,duration REAL,checked INTEGER)"
+        )
+        db.execute(
+            "INSERT INTO files(path,status,level) VALUES('/legacy.mp4','suspicious','deep')"
+        )
+        db.commit()
+        db.close()
+        self.assertIsNone(self.call()["rows"][0]["playback"])
+        self.assertEqual(self.call()["counts"], {"suspicious": 1})
 
     def test_category_scan(self):
         def initial(path, *args, **kwargs):

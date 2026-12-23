@@ -65,6 +65,91 @@
       { input: { ids: [scene], tag_ids: { mode: "ADD", ids: [tag.id] } } },
     );
   }
+  function Playback({ r, scene }) {
+    const p = r.playback;
+    if (!p)
+      return r.status === "corrupted" || r.status === "suspicious"
+        ? h("small", null, "Playback unrated · run Deep with v0.0.6")
+        : null;
+    const messages = {
+      continuous: "Output continued through the fault",
+      complete: "Full decode completed with a warning",
+      resumed: "Playback resumed",
+      seek: "Later footage decoded after seeking",
+      end: "Warning near the end of the check",
+      short: "Playback ended early",
+      none: "No recovery observed",
+      recurring: "Playback problems recur",
+      inconclusive: "Recovery check inconclusive",
+    };
+    const delay =
+      p.continuous != null && r.at != null
+        ? Math.round(p.continuous - r.at)
+        : 0;
+    const samples = p.samples || [];
+    const good = samples.filter((x) => x.ok).length;
+    function jump(t, label) {
+      return r.scene
+        ? h(
+            "a",
+            {
+              href: scene + "?t=" + Math.floor(t),
+              title: "Open default scene file",
+            },
+            label,
+          )
+        : label;
+    }
+    return h(
+      "div",
+      { className: "sh-recovery" },
+      h(
+        "strong",
+        { className: "sh-" + p.impact },
+        p.impact === "unknown" ? "Unrated" : p.impact + " impact",
+      ),
+      " · ",
+      messages[p.outcome] || "Review manually",
+      p.continuous != null &&
+        p.outcome !== "continuous" &&
+        h(
+          "div",
+          null,
+          "Output resumed near ",
+          jump(p.continuous, clock(p.continuous)),
+          delay > 0 ? " · about " + delay + " s after the issue" : null,
+        ),
+      p.outcome === "seek" &&
+        p.seek != null &&
+        h("div", null, "First successful seek · ", jump(p.seek, clock(p.seek))),
+      samples.length > 0 &&
+        h(
+          "details",
+          null,
+          h(
+            "summary",
+            null,
+            good +
+              " / " +
+              samples.length +
+              " later samples with sustained output",
+          ),
+          ...samples.map((x) =>
+            h(
+              "div",
+              { key: x.at },
+              jump(x.at, clock(x.at)),
+              x.ok
+                ? x.errors
+                  ? " · Output with warnings"
+                  : " · Passed"
+                : " · Incomplete output",
+            ),
+          ),
+        ),
+    );
+  }
+
   function Row({ r }) {
     const [links, setLinks] = useState(null);
     const [tag, setTag] = useState("Tag Corrupted");
@@ -151,9 +236,7 @@
           h(
             "div",
             null,
-            (r.level === "smart"
-              ? "Failed sample near "
-              : "Decode stopped near ") +
+            (r.level === "smart" ? "Failed sample near " : "Issue near ") +
               clock(r.at) +
               " / " +
               clock(r.duration) +
@@ -161,7 +244,15 @@
               Math.round((100 * r.at) / r.duration) +
               "% into file",
           ),
-        h("div", { className: "sh-detail" }, r.detail),
+        h(Playback, { r, scene }),
+        r.playback
+          ? h(
+              "details",
+              null,
+              h("summary", null, "Technical details"),
+              h("div", { className: "sh-detail" }, r.detail),
+            )
+          : h("div", { className: "sh-detail" }, r.detail),
       ),
       h(
         "div",
@@ -278,7 +369,13 @@
         setNotice(e.message);
       }
     }
-    const { info = {}, counts = {}, rows = [], total = 0 } = report || {};
+    const {
+      info = {},
+      counts = {},
+      impacts = {},
+      rows = [],
+      total = 0,
+    } = report || {};
     const levels = report?.levels?.[status] || {};
     const ready = report?.desktop === desktop && !error;
     const count = Object.values(levels).reduce((sum, n) => sum + n, 0);
@@ -323,6 +420,33 @@
                 : Object.values(counts).reduce((a, b) => a + b, 0),
             ),
           ),
+        ),
+      ),
+      h(
+        "div",
+        { className: "sh-impact-options" },
+        h("strong", null, "Playback impact"),
+        ...["severe", "degraded", "minor"].map((key) =>
+          h(
+            "button",
+            {
+              key,
+              type: "button",
+              className: "sh-" + key,
+              "aria-pressed": status === key,
+              onClick: () => {
+                setStatus(key);
+                setScope("resume");
+                setOffset(0);
+              },
+            },
+            key + " · " + (impacts[key] || 0),
+          ),
+        ),
+        h(
+          "small",
+          null,
+          "Ratings cover flagged files only. A successful seek can skip damaged footage.",
         ),
       ),
       h(
@@ -434,7 +558,7 @@
         h(
           "small",
           null,
-          "Rechecks corrupted and suspicious files only. Deeper results are preserved.",
+          "Choose Deep to rate playback recovery for all corrupted and suspicious files. Deeper results are preserved.",
         ),
       !info.running &&
         counts.unchecked > 0 &&

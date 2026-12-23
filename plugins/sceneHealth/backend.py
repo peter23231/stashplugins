@@ -59,6 +59,13 @@ def connect():
         status TEXT DEFAULT 'unchecked', level TEXT, detail TEXT, at REAL, duration REAL, checked INTEGER);
       CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT);
     """)
+    if not any(r["name"] == "playback" for r in db.execute("PRAGMA table_info(files)")):
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if not any(
+                r["name"] == "playback" for r in db.execute("PRAGMA table_info(files)")
+            ):
+                db.execute("ALTER TABLE files ADD COLUMN playback TEXT")
     db.executescript(dispatch.SCHEMA)
     return db
 
@@ -137,6 +144,17 @@ def fingerprint(path):
         return None
 
 
+IMPACTS = ("severe", "degraded", "minor")
+IMPACT_SQL = "json_extract(playback,'$.impact')"
+
+
+def public_row(row):
+    data = dict(row)
+    if data["playback"]:
+        data["playback"] = json.loads(data["playback"])
+    return data
+
+
 def scan(db, query, args, stop, gpu=False):
     mode = args["mode"]
     category = ""
@@ -144,7 +162,8 @@ def scan(db, query, args, stop, gpu=False):
         category = args.get("category")
         mode = args.get("level")
         if (
-            category not in ("corrupted", "suspicious", "healthy", "unchecked")
+            category
+            not in (*IMPACTS, "corrupted", "suspicious", "healthy", "unchecked")
             or mode not in LEVELS
         ):
             raise ValueError("Invalid scan category or level")
@@ -169,7 +188,10 @@ def scan(db, query, args, stop, gpu=False):
     )
     files = inventory(query, config["general"], settings.get("discover"), scene, stop)
     old = {
-        r["path"]: r for r in db.execute("SELECT path,stamp,status,level FROM files")
+        r["path"]: r
+        for r in db.execute(
+            f"SELECT path,stamp,status,level,{IMPACT_SQL} AS impact FROM files"
+        )
     }
     # Snapshot the status before any results change. Never prune unrelated
     # inventory rows when a scan is restricted to a category.
@@ -177,7 +199,7 @@ def scan(db, query, args, stop, gpu=False):
         files = {
             p: ids
             for p, ids in files.items()
-            if p in old and old[p]["status"] == category
+            if p in old and category in (old[p]["status"], old[p]["impact"])
         }
     jobs = []
     rows = []
@@ -219,7 +241,7 @@ def scan(db, query, args, stop, gpu=False):
         )
         db.executemany(
             """UPDATE files SET stamp=?,status='unchecked',level=NULL,detail=NULL,
-                        at=NULL,duration=NULL,checked=NULL WHERE path=?""",
+                        at=NULL,duration=NULL,checked=NULL,playback=NULL WHERE path=?""",
             [
                 (stamp, p)
                 for p, _, _, stamp in rows
@@ -256,7 +278,7 @@ def scan(db, query, args, stop, gpu=False):
             for (path, stamp), r in zip(batch, pool.map(work, batch)):
                 with db:
                     db.execute(
-                        """UPDATE files SET status=?, level=?, detail=?, at=?, duration=?, checked=?
+                        """UPDATE files SET status=?, level=?, detail=?, at=?, duration=?, checked=?, playback=?
                                WHERE path=? AND stamp IS ?""",
                         (
                             r["status"],
@@ -265,6 +287,7 @@ def scan(db, query, args, stop, gpu=False):
                             r.get("at"),
                             r.get("duration"),
                             int(time.time()),
+                            dispatch.playback_json(r),
                             path,
                             stamp,
                         ),
@@ -289,16 +312,31 @@ def report(db, args):
         (root, root),
     ):
         levels.setdefault(status, {})[level or "none"] = count
+    impacts = {}
+    for impact, level, count in db.execute(
+        f"SELECT {IMPACT_SQL},level,count(*) FROM files WHERE playback IS NOT NULL GROUP BY 1,2"
+    ):
+        if impact in IMPACTS:
+            impacts[impact] = impacts.get(impact, 0) + count
+    for impact, level, count in db.execute(
+        f"SELECT {IMPACT_SQL},level,count(*) FROM files WHERE playback IS NOT NULL AND substr(path,1,length(?))=? GROUP BY 1,2",
+        (root, root),
+    ):
+        if impact in IMPACTS:
+            levels.setdefault(impact, {})[level] = count
     where = " WHERE instr(lower(path), lower(?))"
     params = [str(args.get("search") or "")]
     if args.get("status"):
-        where += " AND status=?"
+        where += (
+            f" AND {IMPACT_SQL}=?" if args["status"] in IMPACTS else " AND status=?"
+        )
         params.append(args["status"])
     total = db.execute("SELECT count(*) FROM files" + where, params).fetchone()[0]
     rows = db.execute(
         "SELECT * FROM files"
         + where
-        + """ ORDER BY CASE status WHEN 'corrupted' THEN 0
+        + f""" ORDER BY CASE {IMPACT_SQL} WHEN 'severe' THEN 0 WHEN 'degraded' THEN 1
+        WHEN 'minor' THEN 3 ELSE 2 END, CASE status WHEN 'corrupted' THEN 0
         WHEN 'suspicious' THEN 1 WHEN 'unchecked' THEN 2 ELSE 3 END, path LIMIT 50 OFFSET ?""",
         params + [max(0, int(args.get("offset", 0)))],
     )
@@ -306,8 +344,9 @@ def report(db, args):
         "info": info,
         "counts": counts,
         "levels": levels,
+        "impacts": impacts,
         "total": total,
-        "rows": [dict(r) for r in rows],
+        "rows": [public_row(r) for r in rows],
     }
 
 

@@ -80,6 +80,41 @@ def stop_queue(db):
             update(db, message="Desktop stopped · run again to resume")
 
 
+def playback_json(result):
+    evidence = result.get("playback")
+    if not evidence or result["status"] not in ("corrupted", "suspicious"):
+        return None
+    if not isinstance(evidence, dict) or evidence.get("impact") not in (
+        "minor",
+        "degraded",
+        "severe",
+        "unknown",
+    ):
+        raise ValueError("Invalid playback rating")
+    samples = evidence.get("samples", [])
+    if not isinstance(samples, list) or len(samples) > 5:
+        raise ValueError("Invalid recovery samples")
+    for sample in samples:
+        if (
+            not isinstance(sample, dict)
+            or type(sample.get("ok")) is not bool
+            or type(sample.get("at")) not in (int, float)
+        ):
+            raise ValueError("Invalid recovery sample")
+    times = [evidence.get("continuous"), evidence.get("seek")] + [
+        s["at"] for s in samples
+    ]
+    if any(
+        t is not None and (type(t) not in (int, float) or not math.isfinite(t) or t < 0)
+        for t in times
+    ):
+        raise ValueError("Invalid playback time")
+    encoded = json.dumps(evidence, allow_nan=False)
+    if len(encoded) > 2048:
+        raise ValueError("Playback evidence too large")
+    return encoded
+
+
 def validate(result):
     status = result["status"]
     if status not in ("corrupted", "suspicious", "healthy", "unchecked"):
@@ -142,9 +177,18 @@ def operation(db, args, fingerprint):
                     None,
                 )
             db.execute(
-                """UPDATE files SET status=?,level=?,detail=?,at=?,duration=?,checked=?
+                """UPDATE files SET status=?,level=?,detail=?,at=?,duration=?,checked=?,playback=?
                        WHERE path=?""",
-                (status, row["level"], detail, at, duration, now, path),
+                (
+                    status,
+                    row["level"],
+                    detail,
+                    at,
+                    duration,
+                    now,
+                    playback_json(args["result"]) if status != "unchecked" else None,
+                    path,
+                ),
             )
             db.execute("DELETE FROM pending WHERE path=?", (path,))
             db.execute(
