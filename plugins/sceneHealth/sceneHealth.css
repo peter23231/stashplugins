@@ -91,3 +91,9 @@
   padding: 0.4rem;
   max-width: 100%;
 }
+.sh-main .sh-scope {
+  padding: 0.65rem 0.9rem;
+  border-left: 3px solid #70d2ee;
+  background: #162431;
+  color: #ebf6ff;
+}

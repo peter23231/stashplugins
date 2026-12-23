@@ -139,6 +139,15 @@ def fingerprint(path):
 
 def scan(db, query, args, stop, gpu=False):
     mode = args["mode"]
+    category = ""
+    if mode == "category":
+        category = args.get("category")
+        mode = args.get("level")
+        if (
+            category not in ("corrupted", "suspicious", "healthy", "unchecked")
+            or mode not in LEVELS
+        ):
+            raise ValueError("Invalid scan category or level")
     config = query(CONFIG)["configuration"]
     settings = (config["plugins"] or {}).get("sceneHealth") or {}
     scene = None
@@ -149,11 +158,27 @@ def scan(db, query, args, stop, gpu=False):
         mode = "smart"
     workers = max(1, min(4, int(settings.get("workers") or 1)))
     threads = max(1, min(16, int(settings.get("threads") or 2)))
-    state(db, message="Building inventory", done=0, total=0, cached=0, outside=0)
+    state(
+        db,
+        message="Building inventory",
+        category=category,
+        done=0,
+        total=0,
+        cached=0,
+        outside=0,
+    )
     files = inventory(query, config["general"], settings.get("discover"), scene, stop)
     old = {
         r["path"]: r for r in db.execute("SELECT path,stamp,status,level FROM files")
     }
+    # Snapshot the status before any results change. Never prune unrelated
+    # inventory rows when a scan is restricted to a category.
+    if category:
+        files = {
+            p: ids
+            for p, ids in files.items()
+            if p in old and old[p]["status"] == category
+        }
     jobs = []
     rows = []
     for path, (sid, fid) in files.items():
@@ -167,7 +192,9 @@ def scan(db, query, args, stop, gpu=False):
             and prev["status"] != "unchecked"
             and LEVELS.index(prev["level"]) >= LEVELS.index(mode)
         )
-        if args.get("flagged"):
+        if category:
+            jobs.append((path, stamp))
+        elif args.get("flagged"):
             # Retry findings without downgrading deeper checks or scanning
             # the healthy library when a deeper level is selected.
             if (
@@ -180,7 +207,7 @@ def scan(db, query, args, stop, gpu=False):
             jobs.append((path, stamp))
         rows.append((path, sid, fid, stamp))
     with db:
-        if not scene:
+        if not scene and not category:
             db.executemany(
                 "DELETE FROM files WHERE path=?",
                 [(p,) for p in old.keys() - files.keys()],
@@ -254,6 +281,14 @@ def report(db, args):
         info["running"] = locked(handle)
     dispatch.describe(db, info)
     counts = dict(db.execute("SELECT status,count(*) FROM files GROUP BY status"))
+    # Scope counts cover all pages, regardless of the text search.
+    root = str(args.get("desktop") or "").rstrip("/") + "/"
+    levels = {}
+    for status, level, count in db.execute(
+        "SELECT status,level,count(*) FROM files WHERE substr(path,1,length(?))=? GROUP BY status,level",
+        (root, root),
+    ):
+        levels.setdefault(status, {})[level or "none"] = count
     where = " WHERE instr(lower(path), lower(?))"
     params = [str(args.get("search") or "")]
     if args.get("status"):
@@ -270,6 +305,7 @@ def report(db, args):
     return {
         "info": info,
         "counts": counts,
+        "levels": levels,
         "total": total,
         "rows": [dict(r) for r in rows],
     }
@@ -288,7 +324,7 @@ def handle(payload, *, query=None, gpu=False):
             cancel.touch()
             dispatch.stop_queue(db)
             return "Stopping"
-        if mode not in (*LEVELS, "import"):
+        if mode not in (*LEVELS, "import", "category"):
             raise ValueError("Unknown action")
         with (DATA / "scan.lock").open("a") as handle:
             if locked(handle) or dispatch.current(db):

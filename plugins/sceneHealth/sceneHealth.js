@@ -206,7 +206,7 @@
     const [offset, setOffset] = useState(0);
     const [desktop, setDesktop] = useState("");
     const [scope, setScope] = useState("resume");
-    const force = scope === "all";
+    const force = !status && scope === "all";
     const [report, setReport] = useState(null);
     const [error, setError] = useState("");
     const [notice, setNotice] = useState("");
@@ -221,9 +221,15 @@
         timer;
       async function poll() {
         try {
-          const result = await op({ mode: "report", search, status, offset });
+          const result = await op({
+            mode: "report",
+            search,
+            status,
+            offset,
+            desktop,
+          });
           if (!active) return;
-          setReport(result);
+          setReport({ ...result, desktop });
           setError("");
           if (result.info.running) setNotice("");
           if (offset && offset >= result.total) setOffset(0);
@@ -237,12 +243,17 @@
         active = false;
         clearTimeout(timer);
       };
-    }, [search, status, offset, refresh]);
+    }, [search, status, offset, refresh, desktop]);
     async function start(mode) {
       if (
-        force &&
+        (force ||
+          (status &&
+            ((mode === "quick" && levels.smart) ||
+              (mode !== "deep" && levels.deep)))) &&
         !confirm(
-          "Replace cached results, including deeper checks, with a new " +
+          "Replace cached results, including deeper checks, for " +
+            (status || "all files") +
+            " with a new " +
             mode +
             " scan?",
         )
@@ -252,7 +263,11 @@
       try {
         const result = await gql(
           'mutation($a:Map){runPluginTask(plugin_id:"sceneHealth",description:"Scene Health",args_map:$a)}',
-          { a: { mode, force, desktop, flagged: scope === "flagged" } },
+          {
+            a: status
+              ? { mode: "category", level: mode, category: status, desktop }
+              : { mode, force, desktop, flagged: scope === "flagged" },
+          },
         );
         setNotice(
           "Submitted job #" + result.runPluginTask + " · see Stash tasks",
@@ -264,6 +279,12 @@
       }
     }
     const { info = {}, counts = {}, rows = [], total = 0 } = report || {};
+    const levels = report?.levels?.[status] || {};
+    const ready = report?.desktop === desktop && !error;
+    const count = Object.values(levels).reduce((sum, n) => sum + n, 0);
+    const name = status
+      ? status[0].toUpperCase() + status.slice(1)
+      : "All files";
     const desktops = info.desktops || [];
     const selected = info.running ? info.desktop || "" : desktop;
     const offline = selected && !desktops.some((d) => d.root === selected);
@@ -275,6 +296,52 @@
         "p",
         null,
         "Quick checks headers. Smart samples playback and checks the tail. Deep decodes every audio and video stream.",
+      ),
+      h("strong", null, "Choose a category to scan"),
+      h(
+        "div",
+        { className: "sh-cards" },
+        ...["", ...statuses].map((s) =>
+          h(
+            "button",
+            {
+              key: s,
+              className: "sh-" + s,
+              "aria-pressed": s === status,
+              onClick: () => {
+                setStatus(s);
+                setScope("resume");
+                setOffset(0);
+              },
+            },
+            s || "All files",
+            h(
+              "strong",
+              null,
+              s
+                ? counts[s] || 0
+                : Object.values(counts).reduce((a, b) => a + b, 0),
+            ),
+          ),
+        ),
+      ),
+      h(
+        "div",
+        { className: "sh-scope", "aria-live": "polite" },
+        h("strong", null, "Scan target · " + name),
+        status
+          ? " · " +
+              (ready
+                ? count + " file" + (count === 1 ? "" : "s")
+                : "Checking count…") +
+              (desktop ? " under " + desktop : "") +
+              " · Includes cached results across all pages."
+          : " · " +
+              (scope === "flagged"
+                ? "Corrupted and suspicious only"
+                : force
+                  ? "Recheck every file"
+                  : "Resume and check new files"),
       ),
       h(
         "div",
@@ -305,9 +372,16 @@
         ),
         ...Object.entries(modes).map(([mode, title]) =>
           button(
-            mode[0].toUpperCase() + mode.slice(1) + " scan",
+            mode[0].toUpperCase() +
+              mode.slice(1) +
+              " scan" +
+              (status ? " · " + name + (ready ? " (" + count + ")" : "") : ""),
             () => start(mode),
-            !!info.running || !!offline || notice === "Submitting…",
+            !!info.running ||
+              !!offline ||
+              !ready ||
+              (!!status && !count) ||
+              notice === "Submitting…",
             title,
           ),
         ),
@@ -315,27 +389,30 @@
           ? button("Stop", () =>
               op({ mode: "stop" }).catch((e) => setNotice(e.message)),
             )
-          : h(
-              "label",
-              null,
-              "Scan scope ",
-              h(
-                "select",
-                {
-                  className: "sh-target",
-                  value: scope,
-                  onChange: (e) => setScope(e.target.value),
-                },
-                h("option", { value: "resume" }, "Resume / scan new files"),
-                h("option", { value: "flagged" }, "Recheck flagged only"),
-                h("option", { value: "all" }, "Recheck all files"),
+          : status
+            ? null
+            : h(
+                "label",
+                null,
+                "Scan scope ",
+                h(
+                  "select",
+                  {
+                    className: "sh-target",
+                    value: scope,
+                    onChange: (e) => setScope(e.target.value),
+                  },
+                  h("option", { value: "resume" }, "Resume / scan new files"),
+                  h("option", { value: "flagged" }, "Recheck flagged only"),
+                  h("option", { value: "all" }, "Recheck all files"),
+                ),
               ),
-            ),
       ),
       h(
         "p",
         { "aria-live": "polite" },
         error || notice || info.message || "Run Smart scan to get started.",
+        info.category ? " · " + info.category : "",
         info.total > 0
           ? " · " + info.done + " / " + info.total + " processed"
           : "",
@@ -352,7 +429,8 @@
             ? "Desktop available. Choose a mount to offload scanning."
             : "No desktop connected. Start worker.py on your PC to scan there.",
       ),
-      scope === "flagged" &&
+      !status &&
+        scope === "flagged" &&
         h(
           "small",
           null,
@@ -373,36 +451,10 @@
         }),
       h(
         "div",
-        { className: "sh-cards" },
-        ...["", ...statuses].map((s) =>
-          h(
-            "button",
-            {
-              key: s,
-              className: "sh-" + s,
-              "aria-pressed": s === status,
-              onClick: () => {
-                setStatus(s);
-                setOffset(0);
-              },
-            },
-            s || "All files",
-            h(
-              "strong",
-              null,
-              s
-                ? counts[s] || 0
-                : Object.values(counts).reduce((a, b) => a + b, 0),
-            ),
-          ),
-        ),
-      ),
-      h(
-        "div",
         { className: "sh-actions" },
         h("input", {
           type: "search",
-          placeholder: "Filter by path or filename",
+          placeholder: "Search results only · does not change scan",
           value: search,
           onChange: (e) => {
             setOffset(0);

@@ -61,6 +61,7 @@ const path = require("node:path");
                   info: { desktops: [{ root: "/media", gpu: 1 }] },
                   total: rows.length,
                   counts: { corrupted: 1 },
+                  levels: { corrupted: { deep: 1 } },
                   rows,
                 },
               };
@@ -123,6 +124,29 @@ const path = require("node:path");
     );
     await p.getByRole("button", { name: /healthy/i }).click();
     await p.getByText(/No files/).waitFor();
+    assert.equal(
+      await p.getByText("Deep scan · Healthy (0)").isDisabled(),
+      true,
+    );
+    await p.locator(".sh-cards .sh-corrupted").click();
+    assert.equal(await p.getByLabel("Scan scope").count(), 0);
+    await p.getByText("Deep scan · Corrupted (1)").click();
+    await p.waitForFunction(() =>
+      calls.some((c) => c.variables.a?.mode === "category"),
+    );
+    assert.deepEqual(
+      await p.evaluate(
+        () => calls.find((c) => c.variables.a?.mode === "category").variables.a,
+      ),
+      {
+        mode: "category",
+        category: "corrupted",
+        level: "deep",
+        desktop: "/media",
+      },
+    );
+    await p.locator(".sh-cards button").first().click();
+    assert.equal(await p.getByLabel("Scan scope").inputValue(), "resume");
     assert.deepEqual(errors, []);
     console.log("Dashboard passed");
   } finally {

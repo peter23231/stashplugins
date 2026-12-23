@@ -1,4 +1,4 @@
-# Scene Health 0.0.4
+# Scene Health 0.0.5
 
 Extract the sceneHealth directory into the Stash plugins directory, reload plugins and refresh your browser. Open **Settings → Tools → Scene Health** or visit `/plugins/scene-health`. Requires Linux, Python 3.10+ with SQLite, ffmpeg and ffprobe in PATH. The plugin needs write access to a private sibling directory named `.sceneHealth-data`. Set SCENE_HEALTH_DATA to change it. Use local persistent storage with working SQLite and file locks. Stash supplies its session cookie for GraphQL. STASH_API_KEY is an optional environment fallback.
 
@@ -10,11 +10,11 @@ Extract the sceneHealth directory into the Stash plugins directory, reload plugi
 
 Healthy means the selected check passed. Suspicious means an inconclusive anomaly. Unchecked includes unavailable files and timeouts. Review the evidence before replacing media. A seek error alone may be decoder-specific.
 
-Scans run as Stash jobs. Leaving the page is fine. Use Stop on the dashboard, then start the same mode to resume. Results persist by path, inode, size and modification time. Unchecked files retry. An equal or deeper result is reused unless you choose Recheck all files, which can replace a Deep finding with a Quick result. Filters apply to displayed results only. Each manual scan inventories the entire configured library. One scan runs at a time. Start with one worker and two decoder threads.
+Scans run as Stash jobs. Leaving the page is fine. Use Stop on the dashboard, then start the same mode to resume. Results persist by path, inode, size and modification time. Unchecked files retry. An equal or deeper result is reused unless you choose Recheck all files, which can replace a Deep finding with a Quick result. Select a status card to recheck just that category, including cached results on every page. The scan buttons show the category and count within the selected mount. The queue uses the category membership when the job starts. Search only filters the results list. Each manual scan inventories the entire configured library. One scan runs at a time. Start with one worker and two decoder threads.
 
 ## Reviewing previous findings
 
-After upgrading the plugin and worker, choose **Recheck flagged only** and run Smart. This retries unchanged corrupted and suspicious files with Quick or Smart results, even if cached. It skips healthy files and preserves Deep results. Choose Deep with the same scope to check the remaining flagged files continuously. Use Resume for unchecked, new or modified files. The displayed path and status filters never limit the queue.
+Under **All files**, choose **Recheck flagged only** and run Smart. This retries unchanged corrupted and suspicious files with Quick or Smart results, even if cached. It skips healthy files and preserves Deep results. Choose Deep with the same scope to check the remaining flagged files continuously. Use Resume for unchecked, new or modified files.
 
 An unknown trailer after MP4 data no longer establishes truncation. Successful decodes with only null-output DTS warnings retain a note. Decoder errors, short samples and failed processes still require review. A successful Smart scan cannot guarantee smooth playback of unsampled sections.
 
@@ -28,7 +28,7 @@ Play opens the default scene file ten seconds before the estimated issue where a
 
 ## Remote desktop worker
 
-Upgrade both the Stash plugin and the desktop copy to 0.0.4. Keep the existing private data directory for cached checks. No inbound desktop port or additional service is required. Use only a trusted Stash instance. Anyone with access to plugin operations can participate in its queue.
+Upgrade the Stash plugin to 0.0.5. The 0.0.4 desktop worker remains compatible. Keep the existing private data directory for cached checks. No inbound desktop port or additional service is required. Use only a trusted Stash instance. Anyone with access to plugin operations can participate in its queue.
 
 1. Mount the same media share on the desktop, preferably read-only. Verify a file under Stash’s `/media` has the same relative path under the desktop mount. On KDE Plasma with KIOFuse and qdbus6, you can pass `--folder smb://server/share/` directly. Sign in through Dolphin first if required. Run the worker in your desktop session. Other environments require a mounted directory.
 2. Create `~/.config/sceneHealth/config.ini` (or use the same relative path under XDG_CONFIG_HOME) with permissions 0600. Use the final HTTPS URL. Leave api_key blank for an unauthenticated instance.

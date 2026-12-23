@@ -205,6 +205,53 @@ class BackendTest(unittest.TestCase):
         self.assertFalse(self.call()["info"]["running"])
         self.assertEqual(self.call()["counts"], {"unchecked": 2})
 
+    def test_category_scan(self):
+        def initial(path, *args, **kwargs):
+            return {
+                "status": "corrupted" if path == str(self.path) else "suspicious",
+                "detail": "first",
+            }
+
+        with patch.object(backend, "check", side_effect=initial):
+            self.call("deep")
+        original = self.call(status="suspicious")["rows"]
+        self.assertEqual(
+            self.call(search="not-found")["levels"]["corrupted"], {"deep": 1}
+        )
+        with patch.object(
+            backend, "check", return_value={"status": "healthy", "detail": "ok"}
+        ) as check:
+            self.call("category", level="deep", category="corrupted")
+            self.assertEqual(check.call_count, 1)
+            self.assertEqual(check.call_args.args[:2], (str(self.path), "deep"))
+            self.assertEqual(self.call(status="suspicious")["rows"], original)
+            self.assertEqual(self.call()["counts"], {"healthy": 1, "suspicious": 1})
+            self.call("category", level="deep", category="corrupted")
+            self.assertEqual(self.call()["info"]["total"], 0)
+            with self.assertRaises(ValueError):
+                self.call("category", level="deep", category="")
+            self.assertEqual(check.call_count, 1)
+
+    def test_category_desktop(self):
+        root = str(self.path.parent)
+        with patch.object(
+            backend,
+            "check",
+            side_effect=[
+                {"status": "unchecked", "detail": "failed"},
+                {"status": "healthy", "detail": "good"},
+            ],
+        ):
+            self.call("smart")
+        self.call("claim", root=root)
+        expected = self.call(status="unchecked")["rows"][0]["path"]
+        self.call("category", category="unchecked", level="deep", desktop=root)
+        job = self.call("claim", root=root)
+        self.assertEqual(job["path"], expected)
+        self.assertEqual(job["level"], "deep")
+        self.assertTrue(self.call("claim", root=root)["idle"])
+        self.assertEqual(self.call()["info"]["category"], "unchecked")
+
     def test_flagged_filter(self):
         with patch.object(
             backend,
