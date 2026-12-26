@@ -274,6 +274,10 @@
     return `${sign}${sec.toFixed(decimals)}s`;
   }
 
+  function isHevcCodec(codec) {
+    return /^(hevc|h\.?265|hev1|hvc1)$/i.test(String(codec || "").trim());
+  }
+
   function escHtml(str) {
     return String(str || "")
       .replace(/&/g, "&amp;")
@@ -909,7 +913,11 @@
             motionText = parts.join(" · ") || motionText;
           }
 
-          const picText = `${f.width || "?"}×${f.height || "?"} · ${(f.video_codec || "?").toUpperCase()} · ${fmtBitrate(f.bit_rate)}`;
+          const isHevc = isHevcCodec(f.video_codec);
+          const codecHtml = isHevc
+            ? `<span class="sc-spec-pill sc-spec-hevc" title="HEVC (H.265) video codec">${escHtml((f.video_codec || "HEVC").toUpperCase())}</span>`
+            : escHtml((f.video_codec || "?").toUpperCase());
+          const picHtml = `${escHtml(f.width || "?")}×${escHtml(f.height || "?")} · ${codecHtml} · ${escHtml(fmtBitrate(f.bit_rate))}`;
           const audText = `${(f.audio_codec || "?").toUpperCase()}${aInfo.bit_rate ? " · " + fmtBitrate(aInfo.bit_rate) : ""}${aInfo.channels ? ` (${aInfo.channels}ch)` : ""}`;
 
           return `
@@ -927,7 +935,7 @@
                 ${missingTail > 1 ? `<strong class="sc-metric">Possible gap · ${fmtTime(missingTail)}</strong>` : ""}
               </td>
               <td>${escHtml(motionText)}</td>
-              <td>${escHtml(picText)}
+              <td>${picHtml}
                 ${picture ? `<span class="sc-metric">Edge detail ${picture.edge_energy} · Blocking ${picture.blockiness_ratio}</span>` : ""}
               </td>
               <td>${escHtml(audText)}
@@ -1356,7 +1364,7 @@
             <div class="sc-filepath" title="${escHtml(file.path)}">${escHtml(file.path)}</div>
             <div class="sc-specs">
               <span class="sc-spec-pill">${file.width || "?"}×${file.height || "?"}</span>
-              <span class="sc-spec-pill">${escHtml((file.video_codec || "?").toUpperCase())} / ${escHtml((file.audio_codec || "?").toUpperCase())}</span>
+              <span class="sc-spec-pill ${isHevcCodec(file.video_codec) ? "sc-spec-hevc" : ""}" ${isHevcCodec(file.video_codec) ? 'title="HEVC (H.265) video codec"' : ""}>${escHtml((file.video_codec || "?").toUpperCase())} / ${escHtml((file.audio_codec || "?").toUpperCase())}</span>
               <span class="sc-spec-pill">${fmtBitrate(file.bit_rate)}</span>
               ${audioLabel ? `<span class="sc-spec-pill" title="Audio bitrate">${escHtml(audioLabel)}</span>` : ""}
               <span class="sc-spec-pill">${fmtBytes(file.size)}</span>

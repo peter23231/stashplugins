@@ -476,6 +476,13 @@
   border: 1px solid #2f3548;
 }
 
+.sc-spec-hevc {
+  background: rgba(174, 62, 201, 0.24);
+  border-color: #ae3ec9;
+  color: #eebefa;
+  font-weight: 700;
+}
+
 .sc-pane-actions {
   display: flex;
   align-items: center;
