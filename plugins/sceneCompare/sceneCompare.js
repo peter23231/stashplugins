@@ -643,8 +643,11 @@
         } catch {
           // Still try the independent checks when cache loading failed.
         }
-        if (!this.destroyed && token === this._loadToken && this.binaries.ffmpeg && this.binaries.ffprobe)
-          await this._runComparison(false);
+        if (!this.destroyed && token === this._loadToken && this.binaries.ffmpeg && this.binaries.ffprobe) {
+          // Run comparison in the background so loadScene() resolves immediately and never blocks
+          // callers like _deleteFile() while long FFmpeg checks are running.
+          void this._runComparison(false);
+        }
       } catch (err) {
         if (!this.destroyed && token === this._loadToken) {
           this._renderMessage(`Failed to load scene: ${err.message}`);
@@ -1993,6 +1996,19 @@
       if (this.busy) return;
       this.busy = true;
 
+      const confirmBtn = this.el.querySelector(`.sc-pane[data-side="${side}"] [data-action="confirm-delete"]`);
+      if (confirmBtn) {
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = "Deleting…";
+      }
+
+      // Stop any running background FFmpeg analysis so it doesn't contend with delete/fingerprints
+      this.analysisCancelled = true;
+      if (this._activeJobId) {
+        runOp({ mode: "cancel", job_id: this._activeJobId }).catch(() => {});
+        this._activeJobId = null;
+      }
+
       const files = this.scene?.files || [];
       const targetId = this.playerIds[sides.indexOf(side)];
       const targetFile = this._getFile(targetId);
@@ -2006,6 +2022,8 @@
       const nextCandidateId = currentIdx >= 0 ? this.queue[currentIdx + 1]?.id : null;
       const prevCandidateId = currentIdx > 0 ? this.queue[currentIdx - 1]?.id : null;
       const remainingOnScene = files.length - 1;
+      let nextSceneToLoad = null;
+      let nextSceneRefreshQueue = false;
 
       try {
         this._releaseVideos();
@@ -2024,7 +2042,8 @@
         if (!res.ok) {
           this.confirmDeleteSide = null;
           showToast(res.error, true);
-          await this.loadScene(this.sceneId, true);
+          nextSceneToLoad = this.sceneId;
+          nextSceneRefreshQueue = true;
           return;
         }
 
@@ -2032,7 +2051,8 @@
         showToast(`Deleted "${targetFile.basename}"`);
 
         if (remainingOnScene >= 2) {
-          await this.loadScene(this.sceneId, true);
+          nextSceneToLoad = this.sceneId;
+          nextSceneRefreshQueue = true;
           return;
         }
 
@@ -2060,12 +2080,18 @@
           (prevCandidateId && activeQueue.find((s) => String(s.id) === String(prevCandidateId))) ||
           activeQueue[Math.min(Math.max(currentIdx, 0), activeQueue.length - 1)];
 
-        await this.loadScene(pick.id, false);
+        nextSceneToLoad = pick.id;
+        nextSceneRefreshQueue = false;
       } catch (err) {
         showToast(`Delete failed: ${err.message}`, true);
-        await this.loadScene(this.sceneId, false);
+        nextSceneToLoad = this.sceneId;
+        nextSceneRefreshQueue = false;
       } finally {
         this.busy = false;
+      }
+
+      if (nextSceneToLoad && !this.destroyed) {
+        await this.loadScene(nextSceneToLoad, nextSceneRefreshQueue);
       }
     }
 
