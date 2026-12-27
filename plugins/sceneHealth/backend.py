@@ -71,7 +71,16 @@ def migrate(db):
     """Keep passed Deep and Quick checks. Everything else needs the new scanner."""
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if db.execute("PRAGMA user_version").fetchone()[0] >= VERSION:
+        before = db.execute("PRAGMA user_version").fetchone()[0]
+        if before == 2:
+            # 0.0.7 flagged healthy HEVC and H.264 files in Smart scans.
+            db.execute(
+                """UPDATE files SET status='unchecked',level=NULL,at=NULL,damage=NULL,
+                     detail='Needs a new check. 0.0.7 could flag healthy files.'
+                   WHERE status IN ('broken','glitchy') AND level='smart'"""
+            )
+            db.execute(f"PRAGMA user_version={VERSION}")
+        if before >= 2:
             return
         if db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
             with (

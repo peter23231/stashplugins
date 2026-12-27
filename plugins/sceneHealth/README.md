@@ -1,4 +1,4 @@
-# Scene Health 0.0.7
+# Scene Health 0.0.8
 
 Extract the sceneHealth directory into the Stash plugins directory, reload plugins and refresh your browser. Open **Settings → Tools → Scene Health** or visit `/plugins/scene-health`. Requires Linux, Python 3.10+ with SQLite JSON functions, ffmpeg and ffprobe in PATH. The plugin needs write access to a private sibling directory named `.sceneHealth-data`. Set SCENE_HEALTH_DATA to change it. Use local persistent storage with working SQLite and file locks. Stash supplies its session cookie for GraphQL. STASH_API_KEY is an optional environment fallback.
 
@@ -20,7 +20,7 @@ Damage is shown as an amount and a position, such as "About 90 s damaged, from 5
 Pick which files to check, and how thoroughly:
 
 - **Quick** reads the headers and compares the size stated in MP4, AVI and WMV files with the real size. A damaged or zero-padded file can pass.
-- **Smart** is what the Scan button uses. It reads the whole file, decodes all of the main audio track and every video keyframe. It can miss damage of a few kilobytes between keyframes.
+- **Smart** is what the Scan button uses. It reads the whole file, decodes all of the main audio track and every video keyframe. Anything suspicious only counts if footage is missing or a normal decode of that place fails too, because healthy files can log errors when only keyframes are decoded. It can miss damage of a few kilobytes between keyframes.
 - **Deep** decodes every frame of every video and audio stream. It takes much longer. Use it on Broken and Glitchy files for exact positions, or on Fine files to find small picture errors.
 
 An equal or deeper result is reused until the file changes, unless you choose a verdict or **Everything again**. A file that fails to be checked three times is skipped until you check **Not checked only**. There is no limit on how long a file may take, but a check that makes no progress for five minutes is abandoned.
@@ -38,6 +38,10 @@ An equal or deeper result is reused until the file changes, unless you choose a 
 - **Reviewed, ignore** hides a file from the results and from **Broken and glitchy files** scans. It comes back if the file changes, or if a later check finds it Broken when it was not before. **Show ignored** lists these files.
 - Tick files, use **Select page** or **Select all**, then tag or ignore them together. **Tag Corrupted** adds the tag to the whole scene and creates it if needed. Tags are never removed automatically.
 - If another file of the same scene passed a Smart or Deep check, the row says so.
+
+## Upgrading from 0.0.7
+
+0.0.7 marked many healthy HEVC and some H.264 files as Broken or Glitchy. Those Smart findings go back to **Not checked**, so press Scan to check them again. Files that were Fine and Deep results are kept.
 
 ## Upgrading from 0.0.6
 

@@ -13,7 +13,7 @@ import time
 
 # Bump when verdicts change. Stored results from older versions are rechecked,
 # and desktop workers with another version are refused.
-VERSION = 2
+VERSION = 3
 LEVELS = ("quick", "smart", "deep")
 VERDICTS = ("broken", "glitchy", "fine", "unchecked")
 DAMAGE = re.compile(
@@ -43,18 +43,36 @@ HARMLESS = re.compile(
     r"non[- ]monoton\w+ (increasing )?dts",
     re.IGNORECASE,
 )
+# Decoding only keyframes breaks the references between frames, so healthy
+# HEVC and H.264 can log these in Smart.
+KEYFRAMES_ONLY = re.compile(
+    r"duplicate POC|illegal short term buffer|could not find ref|"
+    r"reference (picture|frame)|first field|missing field",
+    re.IGNORECASE,
+)
 MESSAGE = re.compile(r"\[(warning|error|fatal|panic)\] (.*)")
 CORRUPT = re.compile(
     r"packet corrupt|corrupt (input packet|decoded frame)", re.IGNORECASE
 )
-PACKET = re.compile(r"(\d+), +(-?\d+), +(-?\d+), +\d+, +\d+, +0x[0-9a-f]{8}")
+PACKET = re.compile(
+    r"(\d+), +(-?\d+), +(-?\d+), +\d+, +\d+, +0x[0-9a-f]{8}(?:, +[FS]=[^\[]*)?"
+)
 TIMEBASE = re.compile(r"#tb (\d+): (\d+)/(\d+)")
 # ffmpeg closes gaps in these by shifting what follows, so lost time only
 # shows up as a shorter total.
 SHIFTING = {"mpegts", "mpeg", "avi"}
 ASF_HEADER = bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c")
 ASF_PROPERTIES = bytes.fromhex("a1dcab8c47a9cf118ee400c00c205365")
+# One line per packet or frame, written immediately to keep the order.
+TIMELINE = ["-max_interleave_delta", "200000", "-flush_packets", "1"]
+TIMELINE += ["-f", "framecrc", "pipe:1"]
+# Cropping is free and keeps the checksums from costing decode time.
+CROP = "crop=min(iw\\,16):min(ih\\,16):0:0"
+# Garbage can decode as audio with an impossible channel layout. Converting that
+# makes ffmpeg give up on the rest of the file, picking one channel does not.
+MONO = "pan=mono|c0=c0"
 MAX_SPANS = 20
+MAX_CONFIRMED = 8
 
 
 class Stopped(Exception):
@@ -220,30 +238,27 @@ def command(path, level, threads, gpu, audio):
     cmd = ["ffmpeg", "-nostdin", "-nostats", "-hide_banner"]
     cmd += ["-v", "repeat+level+warning", "-max_error_rate", "1"]
     cmd += ["-threads", str(threads)]
-    out = ["-max_interleave_delta", "200000", "-flush_packets", "1"]
-    out += ["-f", "framecrc", "pipe:1"]
     if level == "smart":
         # Read every packet, decode all audio and only the video keyframes.
         cmd += ["-skip_frame:v", "nokey", "-i", str(path), "-map", "0:V:0"]
         if audio:
-            cmd += ["-map", "0:a:0"]
-        cmd += ["-c:v", "copy", *out]
+            cmd += ["-map", "0:a:0", "-af", MONO]
+        cmd += ["-c:v", "copy", *TIMELINE]
         # A separate output, so sparse keyframes cannot delay the timeline.
         return cmd + ["-map", "0:V:0", "-noautoscale", "-f", "null", "-"]
     if gpu:
         cmd += ["-hwaccel", "auto"]
     cmd += ["-i", str(path), "-map", "0:V"]
     if audio:
-        cmd += ["-map", "0:a"]
-    # Cropping is free and keeps the checksums from costing decode time.
-    crop = "crop=min(iw\\,16):min(ih\\,16):0:0"
-    return cmd + ["-vf", crop, "-fps_mode", "passthrough", *out]
+        cmd += ["-map", "0:a", "-af", MONO]
+    return cmd + ["-vf", CROP, "-fps_mode", "passthrough", *TIMELINE]
 
 
 class Timeline:
     """What came out of ffmpeg, second by second."""
 
-    def __init__(self, audio_index):
+    def __init__(self, audio_index, keyframes_only=False):
+        self.keyframes_only = keyframes_only
         self.audio_index = audio_index
         self.errors = collections.Counter()
         self.messages = {}
@@ -282,6 +297,8 @@ class Timeline:
             # can appear in the middle of a line.
             message = MESSAGE.search(PACKET.sub("", line))
             if not message or HARMLESS.search(message[2]):
+                continue
+            if self.keyframes_only and KEYFRAMES_ONLY.search(message[2]):
                 continue
             if message[1] == "warning" and not CORRUPT.search(message[2]):
                 continue
@@ -350,6 +367,42 @@ def damage(line, expected, has_audio, container):
     return [[round(a, 1), round(b, 1)] for a, b in merged]
 
 
+def fails_to_decode(path, start, end, audio, threads, stop):
+    """Decode one place the way a player would, starting well before it."""
+    begin = max(0, start - 10)
+    cmd = ["ffmpeg", "-nostdin", "-nostats", "-hide_banner"]
+    cmd += ["-v", "repeat+level+warning", "-max_error_rate", "1"]
+    cmd += ["-threads", str(threads), "-ss", str(begin), "-i", str(path)]
+    cmd += ["-t", "18", "-map", "0:V:0"]
+    if audio:
+        cmd += ["-map", "0:a:0", "-af", MONO]
+    cmd += ["-vf", CROP, "-fps_mode", "passthrough", *TIMELINE]
+    line = Timeline(1 if audio else None).read(lines(cmd, stop, 300))
+    if not line.video:
+        return True
+    # Errors right after the seek only show that it landed between keyframes.
+    first = start - begin - 2
+    last = min(end, start + 5) - begin + 2
+    return any(first <= second <= last for second in line.errors)
+
+
+def confirm(path, spans, line, expected, audio, container, threads, stop):
+    """Drop Smart findings that a normal decode does not reproduce."""
+    errors, line.errors = line.errors, collections.Counter()
+    missing = damage(line, expected, audio, container)
+    line.errors = errors
+    kept = [s for s in spans if any(a < s[1] and s[0] < b for a, b in missing)]
+    doubtful = [s for s in spans if s not in kept]
+    if len(doubtful) > MAX_CONFIRMED:
+        step = (len(doubtful) - 1) / (MAX_CONFIRMED - 1)
+        picks = [doubtful[round(i * step)] for i in range(MAX_CONFIRMED)]
+    else:
+        picks = doubtful
+    real = [s for s in picks if fails_to_decode(path, *s, audio, threads, stop)]
+    kept += doubtful if len(real) == len(picks) else real
+    return sorted(kept) or missing
+
+
 def at_edge(spans, line, length):
     """Recordings often start or stop in the middle of a frame."""
     return length > 10 and all(
@@ -411,7 +464,7 @@ def check(path, level, threads=2, stop=lambda: False, gpu=False):
         deep = level == "deep"
         audio_index = (len(video) if deep else 1) if audio else None
         cmd = command(path, level, threads, gpu and deep, bool(audio))
-        line = Timeline(audio_index).read(lines(cmd, stop, 300))
+        line = Timeline(audio_index, not deep).read(lines(cmd, stop, 300))
         if gpu and deep and (line.code or line.errors):
             return check(path, level, threads, stop)
         text = line.text()
@@ -433,6 +486,10 @@ def check(path, level, threads=2, stop=lambda: False, gpu=False):
         if missing and container in ("avi", "asf") and expected - line.end <= 2:
             expected = length = line.end * (1 + missing / size)
         spans = damage(line, expected, bool(audio), container)
+        if spans and not deep and not at_edge(spans, line, length):
+            spans = confirm(
+                path, spans, line, expected, bool(audio), container, threads, stop
+            )
         duration = round(length, 2)
         if spans and not at_edge(spans, line, length):
             lost = sum(b - a for a, b in spans)

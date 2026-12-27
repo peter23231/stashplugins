@@ -1,6 +1,6 @@
 name: Scene Health
 description: Find broken and glitchy videos, and how much of each is damaged. Open Scene Health under Settings → Tools.
-version: 0.0.7
+version: 0.0.8
 interface: raw
 exec:
   - python3

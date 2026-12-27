@@ -85,6 +85,56 @@ class MediaTest(unittest.TestCase):
                 r = scanner.check(file, mode)
                 self.assertEqual(r["status"], "fine", (suffix, mode, r))
 
+    def test_keyframe_messages(self):
+        """Healthy files log errors when only their keyframes are decoded."""
+        import re
+
+        bluray = self.root / "bluray.mkv"
+        encode(
+            bluray,
+            "-vf",
+            "noise=alls=12:allf=t",
+            "-preset",
+            "veryfast",
+            "-x264-params",
+            "bluray-compat=1:open-gop=1:keyint=24:slices=4:b-pyramid=strict:bframes=3",
+        )
+        hevc = self.root / "hevc.mkv"
+        encode(
+            hevc,
+            *("-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-x265-params"),
+            "log-level=none:open-gop=1:keyint=64:log2-max-poc-lsb=5",
+        )
+        for file in (bluray, hevc):
+            self.assertEqual(scanner.check(file, "smart")["status"], "fine")
+        # Messages nobody listed yet must not count either.
+        with (
+            patch.object(scanner, "KEYFRAMES_ONLY", re.compile("(?!)")),
+            patch.object(
+                scanner, "fails_to_decode", wraps=scanner.fails_to_decode
+            ) as decode,
+        ):
+            self.assertEqual(scanner.check(bluray, "smart")["status"], "fine")
+            self.assertTrue(decode.called)
+
+    def test_confirm(self):
+        def confirm(spans, bad):
+            line = scanner.Timeline(1)
+            line.code = 0
+            line.video = line.audio = set(range(600))
+            line.last = {0: 600, 1: 600}
+            with patch.object(
+                scanner, "fails_to_decode", side_effect=lambda p, a, b, *_: a in bad
+            ) as decode:
+                kept = scanner.confirm("x", spans, line, 600, True, "mp4", 1, None)
+            return kept, decode.call_count
+
+        many = [[n, n + 1] for n in range(0, 500, 10)]
+        self.assertEqual(confirm(many, set()), ([], 8))
+        self.assertEqual(confirm(many, set(range(500))), (many, 8))
+        self.assertEqual(confirm(many, {490}), ([[490, 491]], 8))
+        self.assertEqual(confirm([[5, 6], [90, 91]], {90}), ([[90, 91]], 2))
+
     def test_opaque_trailer(self):
         file = self.root / "trailer.mp4"
         file.write_bytes(self.source.read_bytes() + b"TAG junk" * 12)
@@ -134,7 +184,7 @@ class MediaTest(unittest.TestCase):
         mixed = read(
             "#tb 0: 1/1",
             packet.format(7),
-            "[h264 @ 0x1] " + packet.format(8) + "[error] bad slice",
+            "[h264 @ 0x1] [error] bad slice" + packet.format(8) + ", F=0x10",
         )
         self.assertEqual(mixed.errors, {8: 1})
         self.assertEqual(mixed.text(), "bad slice")
@@ -445,6 +495,24 @@ class BackendTest(unittest.TestCase):
             (2,),
         )
         db.close()
+
+    def test_rechecks_false_alarms(self):
+        import sqlite3
+
+        def verdict(path, level, *args, **kwargs):
+            status = "broken" if path == str(self.path) else "fine"
+            return {"status": status, "level": level, "detail": "", "at": 1}
+
+        with patch.object(backend, "check", side_effect=verdict):
+            self.call("smart")
+        db = sqlite3.connect(backend.DATA / "health.sqlite")
+        db.execute("PRAGMA user_version=2")
+        db.close()
+        for _ in range(2):
+            self.assertEqual(self.call()["counts"], {"fine": 1, "unchecked": 1})
+        with patch.object(backend, "check", side_effect=verdict) as check:
+            self.call("smart")
+            check.assert_called_once()
 
     def test_category_scan(self):
         def initial(path, *args, **kwargs):
