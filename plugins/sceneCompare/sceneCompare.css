@@ -157,7 +157,7 @@
   flex-direction: column;
   gap: 6px;
   flex-shrink: 0;
-  max-height: 34vh;
+  max-height: 40vh;
   overflow-y: auto;
 }
 
@@ -733,3 +733,57 @@
 @media (max-width: 900px) {
   .sc-page .sc-body { grid-template-columns: 1fr; grid-template-rows: none; grid-auto-rows: minmax(280px, 1fr); }
 }
+
+/* Verdict bar */
+.sc-verdict { padding: 8px 14px 0; flex-shrink: 0; }
+.sc-rec-headline { font-size: 15px; }
+.sc-shortcuts, .sc-pair-stats { color: #adb5bd; }
+.sc-confirm-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.sc-confirm-successor { justify-content: flex-start; margin: 0; }
+#sc-confirm-slot .sc-confirm-bar { margin-top: 8px; padding: 8px 14px; font-size: 13px; }
+#sc-confirm-slot .sc-confirm-warn { font-size: 13px; }
+
+/* Wipe and flip stack B on top of A. Videos stay in place so they don't reload. */
+.sc-overlay-label, .sc-wipe-handle { display: none; }
+.sc-page .sc-body.sc-overlay {
+  position: relative;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  overflow: hidden;
+}
+.sc-overlay .sc-pane { grid-area: 1 / 1; background: transparent; border-color: transparent; border-radius: 0; }
+.sc-overlay .sc-pane-header { display: none; }
+.sc-overlay .sc-pane[data-side="third"], .sc-overlay .sc-pane[data-side="fourth"] { display: none; }
+.sc-overlay .sc-pane[data-side="right"] .sc-video-wrap { clip-path: inset(0 0 0 var(--sc-wipe)); }
+.sc-overlay .sc-overlay-label {
+  display: block;
+  position: absolute;
+  top: 8px;
+  padding: 2px 9px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  font-weight: 700;
+  pointer-events: none;
+}
+.sc-overlay .sc-pane[data-side="left"] .sc-overlay-label { left: 8px; }
+.sc-overlay .sc-pane[data-side="right"] .sc-overlay-label { right: 8px; }
+.sc-overlay .sc-video-status { top: 40px; }
+.sc-overlay .sc-pane[data-side="right"] .sc-video-status { left: auto; right: 8px; }
+.sc-wipe .sc-wipe-handle {
+  display: block;
+  position: absolute;
+  z-index: 2;
+  top: 8px;
+  bottom: 8px;
+  /* 12px is the body padding and 1px the pane border */
+  left: calc(13px + (100% - 26px) * var(--sc-wipe-number, 0.5));
+  width: 18px;
+  margin-left: -9px;
+  cursor: ew-resize;
+  touch-action: none;
+  background: linear-gradient(#fff, #fff) center / 2px 100% no-repeat;
+}
+.sc-wipe .sc-video-wrap { cursor: ew-resize; touch-action: none; }
+.sc-zoomed .sc-video-wrap { cursor: grab; touch-action: none; }
+.sc-zoomed .sc-video { transition: none; }
+.sc-confirm-bar:focus { outline: none; }

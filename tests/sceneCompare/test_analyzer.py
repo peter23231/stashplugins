@@ -215,6 +215,44 @@ class TestRecommendationEngine(unittest.TestCase):
         self.assertEqual(rec["decision"], "identical")
 
 
+    def test_identical_copies_are_judged_once(self):
+        files = {fid: self._entry(fid) for fid in ("1", "2", "3")}
+        for fid in ("1", "2"):
+            files[fid]["sha256"] = "abc"
+        rec = analyzer.recommend(files, {"1:3": self._compared_pair(edge_a=18.0)})
+        self.assertEqual((rec["decision"], rec["preferred_file_id"]), ("prefer_file", "1"))
+        self.assertEqual(rec["identical_copies"], {"2": "1"})
+
+    def test_same_physical_file_is_never_offered_for_deletion(self):
+        files = {fid: self._entry(fid) for fid in ("1", "2")}
+        files["1"].update(sha256="abc", same_file_as="2")
+        files["2"].update(sha256="abc", same_file_as="1")
+        rec = analyzer.recommend(files)
+        self.assertEqual(rec["decision"], "review_manually")
+        self.assertEqual(rec["reason_codes"], ["same_physical_file"])
+
+    def test_three_files_pick_undefeated_copy(self):
+        files = {fid: self._entry(fid, size=int(fid) * 100) for fid in ("1", "2", "3")}
+        pairs = {"1:2": self._compared_pair(edge_a=18.0), "1:3": self._compared_pair(edge_a=18.0),
+                 "2:3": self._compared_pair()}
+        rec = analyzer.recommend(files, pairs)
+        self.assertEqual((rec["decision"], rec["preferred_file_id"]), ("prefer_file", "1"))
+        # Two equally good copies that both beat the third
+        pairs["1:2"] = self._compared_pair()
+        pairs["2:3"] = self._compared_pair(edge_a=18.0)
+        rec = analyzer.recommend(files, pairs)
+        self.assertEqual((rec["decision"], rec["smaller_file_id"]), ("similar_in_samples", "1"))
+        self.assertEqual(rec["candidate_file_ids"], ["1", "2"])
+        # An uncompared rival blocks the verdict
+        del pairs["1:3"], pairs["2:3"]
+        self.assertEqual(analyzer.recommend(files, pairs)["decision"], "review_manually")
+
+    def test_sharper_but_blockier_copy_needs_review(self):
+        files = {fid: self._entry(fid) for fid in ("1", "2")}
+        rec = analyzer.recommend(files, {"1:2": self._compared_pair(edge_a=18.0, blk_a=1.4)})
+        self.assertEqual(rec["reason_codes"], ["detail_blocking_tradeoff"])
+
+
 class TestCacheBehavior(unittest.TestCase):
     def test_cache_invalidation_and_never_caches_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -393,6 +431,34 @@ class TestSyntheticFixtures(unittest.TestCase):
         res = analyzer.verify_full(self.clean_30, cancel_check=lambda: True)
         self.assertEqual(res["state"], "cancelled")
         self.assertIn("cancelled", res["reasons"])
+
+    def test_full_size_detail_separates_original_from_upscale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {n: os.path.join(tmp, n + ".mp4") for n in ("hd", "sd", "up", "blocky")}
+            enc = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+            _run_ffmpeg(["-f", "lavfi", "-i", "mandelbrot=size=1920x1080:rate=5:end_pts=60", "-t", "2",
+                         *enc, "-crf", "14", paths["hd"]])
+            _run_ffmpeg(["-i", paths["hd"], "-vf", "scale=854:480", *enc, "-crf", "16", paths["sd"]])
+            _run_ffmpeg(["-i", paths["sd"], "-vf", "scale=1920:1080", *enc, "-crf", "16", paths["up"]])
+            _run_ffmpeg(["-i", paths["hd"], *enc, "-crf", "45", paths["blocky"]])
+
+            def verdict(a, b):
+                pic = analyzer.compare_picture_samples(paths[a], paths[b], alignment={
+                    "offset_sec": 0.0, "evidence_timestamps": [0.5, 1.0]})
+                files = {}
+                for fid, name in (("1", a), ("2", b)):
+                    files[fid] = {"probe": analyzer.probe_file(paths[name]),
+                                  "full": {"state": "done", "finding": "no_issue_detected"}}
+                return analyzer.recommend(files, {"1:2": {
+                    "align": {"state": "done", "confidence": "high"}, "picture_samples": pic,
+                    "audio": {"state": "done"}}})
+
+            for rival in ("sd", "up", "blocky"):
+                self.assertEqual(verdict("hd", rival)["preferred_file_id"], "1", rival)
+                self.assertEqual(verdict(rival, "hd")["preferred_file_id"], "2", rival)
+            upscale = verdict("up", "sd")
+            self.assertEqual(upscale["decision"], "similar_in_samples")
+            self.assertIn("possible_upscale_no_detail_gain", [w["code"] for w in upscale["warnings"]])
 
     def test_picture_and_audio_comparison(self):
         pic = analyzer.compare_picture_at(self.clean_30, self.trimmed_intro, 3.0, 1.0, include_stills=True)

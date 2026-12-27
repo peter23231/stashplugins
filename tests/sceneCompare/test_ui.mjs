@@ -198,24 +198,24 @@ assert.match(api.formatRecommendationSummary(pick, same, "2", "1").headline, /B 
 assert.match(api.formatRecommendationSummary(pick, same, "2", "3").headline, /File #1/);
 const similar = { decision: "similar_in_samples", smaller_file_id: "2", space_saved_bytes: 500 };
 assert.match(api.formatRecommendationSummary(similar, same, "1", "2").detail, /B · Right/);
-assert.equal(view.analysisExpanded, true);
-const panel = { hidden: false };
+assert.equal(view.analysisExpanded, false, "Details start collapsed");
+const panel = { hidden: true };
 let toggle;
 const button = { addEventListener: (_, cb) => { toggle = cb; }, setAttribute: (_, val) => { button.expanded = val; } };
 view.el.querySelector = sel => ({ "#sc-toggle-analysis": button, "#sc-analysis-panel": panel })[sel];
 view.el.querySelectorAll = () => [];
 view._bindHeaderEvents();
 toggle({ currentTarget: button });
-assert.equal(panel.hidden, true);
-assert.equal(button.expanded, "false");
+assert.equal(panel.hidden, false);
+assert.equal(button.expanded, "true");
 view._render = () => {};
 view._assignPane("left", "1");
 assert.equal(view.leftId, "1");
 assert.equal(view.rightId, "2");
-assert.equal(view.analysisExpanded, false);
+assert.equal(view.analysisExpanded, true);
 toggle({ currentTarget: button });
-assert.equal(panel.hidden, false);
-assert.equal(button.expanded, "true");
+assert.equal(panel.hidden, true);
+assert.equal(button.expanded, "false");
 view.analysis = { recommendation: pick };
 assert.match(view._preferenceBadge("1"), /Preferred/);
 assert.equal(view._preferenceBadge("2"), "");
@@ -224,7 +224,7 @@ assert.equal(view._preferenceBadge("2"), "");
 calls.length = 0;
 view._updateAnalysisPanelInPlace = () => { if (calls.length === 0) view.analysisCancelled = true; };
 await view._runComparison(true);
-assert.deepEqual(calls.map(c => c.check), ["quick"]);
+assert.deepEqual(calls.map(c => c.check), ["hash"]);
 assert.equal(calls[0].refresh, true);
 
 // The analysis queue includes hidden files and survives a failed request.
@@ -256,5 +256,71 @@ assert.match(view._analysisPanelInnerHtml(), /Created · Unavailable/);
 
 view.scene.files = view.scene.files.slice(0, 4);
 assert.equal(view._analysisPanelInnerHtml().match(/data-pair-a=/g).length, 6);
+
+// Keep-one: suggested copy, warnings and space
+const pairFiles = [{ id: "1", basename: "a", size: 100 }, { id: "2", basename: "b", size: 300 }];
+assert.equal(api.suggestedKeeper({ decision: "identical", preferred_file_id: "1" }, [pairFiles[1], pairFiles[0]]), "2");
+assert.equal(api.suggestedKeeper({ decision: "similar_in_samples", smaller_file_id: "1" }, pairFiles), "1");
+assert.equal(api.suggestedKeeper({ decision: "review_manually" }, pairFiles), null);
+assert.equal(api.suggestedKeeper(
+  { decision: "prefer_file", preferred_file_id: "2", identical_copies: { "3": "2" } }, [{ id: "3" }, ...pairFiles]), "3");
+assert.equal(api.reclaimableBytes(pairFiles, "1"), 300);
+assert.equal(api.reclaimableBytes(pairFiles, null), 100);
+
+const ok = { full: { state: "done", finding: "no_issue_detected" } };
+const verdict = { decision: "prefer_file", preferred_file_id: "2", reason_codes: [] };
+const checked = { files: { "1": ok, "2": ok }, pairs: { "1:2": { align: {} } }, recommendation: verdict };
+assert.equal(api.keepWarnings("2", pairFiles, checked).length, 0);
+assert.match(api.keepWarnings("1", pairFiles, checked).join(), /rated better/);
+assert.match(api.keepWarnings("1", pairFiles, null).join(), /not been checked.*not been compared/);
+assert.match(api.keepWarnings("1", pairFiles, checked, ["1"]).join(), /unavailable/);
+assert.equal(api.keepWarnings("1", pairFiles, { recommendation: { decision: "identical" }, duplicates: { "2": "1" } }).length, 0);
+
+const scenes = [{ id: "1", files: pairFiles }, { id: "2", files: [{ id: "8", size: 900 }, { id: "9", size: 900 }] }];
+const order = (mode, status) => Array.from(api.sortQueue(scenes, mode, status), s => s.id).join();
+assert.equal(order("newest"), "1,2");
+assert.equal(order("space"), "2,1");
+assert.equal(order("ready", { "1": { ready: true, decision: "prefer_file", keep: "2" } }), "1,2");
+assert.equal(api.clampPan({ x: 90, y: -90 }, 2).x, 50);
+assert.equal(Math.abs(api.clampPan({ x: 90, y: -90 }, 1).y), 0);
+
+// Deleting several copies: one call, keeper promoted first, and refusals before any mutation
+{
+  const run = async (extra) => {
+    const mutations = [];
+    const res = await api.executeSafeDelete({
+      sceneId: "42", targetIds: ["1", "2"], successorId: "3", expectedFiles: threeFiles,
+      expectedFingerprints: {}, gqlFn: async (q, vars) => mutations.push(vars), cleanupFn: async () => {},
+      fetchSceneFn: async () => ({ id: "42", files: threeFiles }),
+      fetchFingerprintsFn: async () => ({ fingerprints: { "1": {}, "2": {}, "3": {} } }), ...extra,
+    });
+    return { res, mutations };
+  };
+  const good = await run({});
+  assert.equal(good.res.ok, true);
+  assert.equal(good.mutations[0].primary, "3");
+  assert.deepEqual(Array.from(good.mutations[1].ids), ["1", "2"]);
+  const gone = await run({ fetchFingerprintsFn: async () => ({ fingerprints: { "1": {}, "2": {} } }) });
+  assert.equal(gone.res.stage, "no_survivor");
+  assert.equal(gone.mutations.length, 0);
+  const shared = await run({ fetchFingerprintsFn: async () => ({
+    fingerprints: { "1": {}, "2": {}, "3": {} }, shared: { "1": "3", "3": "1" } }) });
+  assert.equal(shared.res.stage, "same_file");
+  assert.equal(shared.mutations.length, 0);
+  assert.equal((await run({ successorId: "2" })).res.stage, "invalid_successor");
+}
+
+// Identical copies skip every slower check
+calls.length = 0;
+controller.fetch = async (_url, options) => {
+  calls.push(JSON.parse(options.body).variables.args);
+  return { ok: true, json: async () => ({ data: { runPluginOperation: {
+    pairs: {}, files: {}, duplicates: { "2": "1" }, recommendation: { decision: "identical", preferred_file_id: "1" },
+  } } }) };
+};
+view.analysis = null;
+await view._runComparison(false);
+assert.deepEqual(calls.map(c => c.check), ["hash"]);
+assert.equal(view.queueStatus["42"].ready, true);
 
 console.log("All SceneCompare UI logic tests passed!");

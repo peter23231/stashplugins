@@ -7,6 +7,7 @@ tested directly on synthetic fixtures without a running Stash instance.
 """
 
 import base64
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -16,12 +17,13 @@ import sys
 import re
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
 import time
 
-ANALYZER_VERSION = "1.2.0"
+ANALYZER_VERSION = "1.3.0"
 
 # Low-resolution grayscale fingerprint dimensions (fast, deterministic, stdlib-only)
 FP_W = 32
@@ -48,7 +50,14 @@ PTS_TIME_RE = re.compile(r"pts_time:\s*(-?\d+(?:\.\d+)?)")
 SHOWINFO_N_RE = re.compile(r"\bn:\s*(\d+)")
 
 MAX_ERROR_EXAMPLES = 15
-CACHE_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
+# Entries are keyed by file size and mtime, so age only limits how long orphans stay on disk.
+CACHE_TTL_SECONDS = 180 * 24 * 60 * 60
+
+# Full-size crop used to measure sharpness and compression blocks
+DETAIL_W = 960
+DETAIL_H = 540
+# Detail ratios below this are treated as equal
+DETAIL_WIN_RATIO = 1.15
 
 
 # ---------------------------------------------------------------------------
@@ -121,15 +130,42 @@ def pair_fingerprint_key(fp_a, fp_b, extra=""):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
-def sha256_file(path, chunk_size=1024 * 1024):
+def sha256_file(path, chunk_size=1024 * 1024, cancel_check=None):
+    """Hash a whole file. Returns None when cancelled."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
+            if cancel_check and cancel_check():
+                return None
             buf = f.read(chunk_size)
             if not buf:
                 break
             h.update(buf)
     return h.hexdigest()
+
+
+def sample_digest(path, size, chunk=65536):
+    """Digest of the start, middle and end. Different digests prove the files differ."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for pos in (0, max(0, size // 2 - chunk // 2), max(0, size - chunk)):
+            f.seek(pos)
+            h.update(f.read(chunk))
+    return h.hexdigest()
+
+
+def same_physical_file(path_a, path_b):
+    """True when two paths lead to the same data, so deleting one would lose both.
+
+    Hard links are excluded: each link can be removed without affecting the other.
+    """
+    try:
+        if os.path.realpath(path_a) == os.path.realpath(path_b):
+            return True
+        a, b = os.stat(path_a), os.stat(path_b)
+    except OSError:
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) and a.st_nlink == 1
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +233,21 @@ class AnalysisCache:
             return True
         except OSError:
             return False
+
+    def prune(self, ttl=CACHE_TTL_SECONDS):
+        """Drop expired entries and lock files left by older versions."""
+        if not os.path.isdir(self.cache_dir):
+            return 0
+        removed = 0
+        for name in os.listdir(self.cache_dir):
+            full = os.path.join(self.cache_dir, name)
+            try:
+                if name.endswith((".json", ".lock")) and time.time() - os.path.getmtime(full) > ttl:
+                    os.unlink(full)
+                    removed += 1
+            except OSError:
+                pass
+        return removed
 
     def clear(self):
         if not os.path.isdir(self.cache_dir):
@@ -311,6 +362,8 @@ def probe_file(path, timeout=20):
             base.update({
                 "width": _safe_int(s.get("width")),
                 "height": _safe_int(s.get("height")),
+                "rotation": next((_safe_int(d.get("rotation")) for d in s.get("side_data_list") or []
+                                  if d.get("rotation") is not None), None),
                 "pix_fmt": s.get("pix_fmt") or None,
                 "avg_frame_rate": _parse_rate(s.get("avg_frame_rate")),
                 "r_frame_rate": _parse_rate(s.get("r_frame_rate")),
@@ -349,6 +402,17 @@ def probe_file(path, timeout=20):
     }
 
 
+try:
+    _LIBC = ctypes.CDLL(None) if sys.platform.startswith("linux") else None
+except OSError:
+    _LIBC = None
+
+
+def _stop_with_parent():
+    """Stash kills a stopped task outright, which would leave a long FFmpeg decode running."""
+    _LIBC.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+
+
 def _decode_stream_pts(path, stream_spec, start_sec=None, duration_sec=None, timeout=120, cancel_check=None):
     """Decode a single stream (v:0 or a:0) with passthrough timestamps, streaming stderr in O(1) RAM.
 
@@ -385,7 +449,8 @@ def _decode_stream_pts(path, stream_spec, start_sec=None, duration_sec=None, tim
     cancelled = False
 
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                preexec_fn=_stop_with_parent if _LIBC else None)
         deadline = time.monotonic() + timeout
         buf = b""
         fd = proc.stderr.fileno()
@@ -682,7 +747,7 @@ def quick_check(path, probe_data=None, timeout_per_window=30):
     }
 
 
-def verify_full(path, probe_data=None, timeout=600, cancel_check=None):
+def verify_full(path, probe_data=None, timeout=None, cancel_check=None):
     """Phase 1: Continuous decode of video and audio streams to EOF with PTS tracking."""
     t0 = time.monotonic()
     if probe_data is None:
@@ -701,6 +766,10 @@ def verify_full(path, probe_data=None, timeout=600, cancel_check=None):
     a_stream = (probe_data.get("audio_streams") or [None])[0]
     expected_v_dur = (v_stream.get("duration") if v_stream else None) or probe_data.get("duration")
     expected_a_dur = (a_stream.get("duration") if a_stream else None) or probe_data.get("duration")
+
+    if timeout is None:
+        # Long or high-resolution files can decode slower than real time on a small server.
+        timeout = max(600, min(4 * 3600, (expected_v_dur or expected_a_dur or 0) * 2))
 
     v_res = _decode_stream_pts(path, "v:0", timeout=timeout, cancel_check=cancel_check) if v_stream else None
     if v_res and v_res.get("reason") == "cancelled":
@@ -1427,6 +1496,50 @@ def _picture_metrics(buf, w, h):
     }
 
 
+def _display_size(stream):
+    w, h = stream.get("width") or 320, stream.get("height") or 180
+    return (h, w) if abs(stream.get("rotation") or 0) % 180 == 90 else (w, h)
+
+
+def _decode_detail_crop(path, timestamp_sec, size, canvas=None, timeout=30):
+    """Decode the centre of one frame at full size, optionally after scaling it to a shared canvas."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    w, h = canvas or size
+    cw, ch = min(DETAIL_W, w) // 8 * 8, min(DETAIL_H, h) // 8 * 8
+    # Keep the crop on the 8x8 codec grid so block edges stay on multiples of 8.
+    x, y = (w - cw) // 2 // 8 * 8, (h - ch) // 2 // 8 * 8
+    scale = f"scale={w}:{h}:flags=bicubic," if (w, h) != tuple(size) else ""
+    cmd = [
+        ffmpeg, "-nostdin", "-hide_banner", "-v", "error",
+        "-ss", f"{max(0.0, timestamp_sec):.3f}", "-i", path, "-map", "0:v:0",
+        "-frames:v", "1", "-vf", f"{scale}format=gray,crop={cw}:{ch}:{x}:{y}",
+        "-f", "rawvideo", "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0 or len(proc.stdout) < cw * ch:
+        return None
+    return proc.stdout[: cw * ch], cw, ch
+
+
+def _detail_metrics(path, timestamp_sec, size, canvas):
+    """Sharpness on the shared canvas, blocking on the file's own pixel grid."""
+    crop = _decode_detail_crop(path, timestamp_sec, size, canvas)
+    if crop is None:
+        return None
+    metrics = _picture_metrics(*crop)
+    if tuple(size) != tuple(canvas):
+        native = _decode_detail_crop(path, timestamp_sec, size)
+        if native is None:
+            return None
+        metrics["blockiness_ratio"] = _picture_metrics(*native)["blockiness_ratio"]
+    return metrics
+
+
 def compare_picture_at(path_a, path_b, time_a, time_b, probe_a=None, probe_b=None, include_stills=True):
     """Phase 3: Compare aligned frames at equal display size with letterbox/crop warnings and neutral metrics."""
     if probe_a is None:
@@ -1436,14 +1549,15 @@ def compare_picture_at(path_a, path_b, time_a, time_b, probe_a=None, probe_b=Non
 
     va = (probe_a.get("video_streams") or [{}])[0]
     vb = (probe_b.get("video_streams") or [{}])[0]
-    wa, ha = va.get("width") or 320, va.get("height") or 180
-    wb, hb = vb.get("width") or 320, vb.get("height") or 180
+    wa, ha = _display_size(va)
+    wb, hb = _display_size(vb)
 
     ar_a = wa / ha if ha else 1.0
     ar_b = wb / hb if hb else 1.0
     aspect_diff = abs(ar_a - ar_b) / max(ar_a, ar_b)
 
-    # Evaluate on a common 320px-wide grid for fast, region-matched metrics
+    # A small common grid is enough for framing and overall difference. Sharpness and
+    # blocking are measured on full-size crops because downscaling removes both.
     cw = min(320, max(160, min(wa, wb)))
     ch = max(90, int(round(cw / ar_a)) // 2 * 2)
 
@@ -1454,8 +1568,11 @@ def compare_picture_at(path_a, path_b, time_a, time_b, probe_a=None, probe_b=Non
 
     lb_a = _detect_letterbox(buf_a, cw, ch)
     lb_b = _detect_letterbox(buf_b, cw, ch)
-    m_a = _picture_metrics(buf_a, cw, ch)
-    m_b = _picture_metrics(buf_b, cw, ch)
+    canvas = (wa, ha) if wa * ha >= wb * hb else (wb, hb)
+    m_a = _detail_metrics(path_a, time_a, (wa, ha), canvas)
+    m_b = _detail_metrics(path_b, time_b, (wb, hb), canvas)
+    if m_a is None or m_b is None:
+        return {"state": "failed", "error": "Could not decode full-size frames"}
 
     sq_err = sum((x - y) ** 2 for x, y in zip(buf_a, buf_b)) / len(buf_a)
     luma_rms = round(math.sqrt(sq_err), 3)
@@ -1691,7 +1808,98 @@ def compare_audio(path_a, path_b, probe_a=None, probe_b=None, offset_sec=0.0):
 # ---------------------------------------------------------------------------
 # Phase 4: Explainable, Order-Independent Recommendation Engine
 # ---------------------------------------------------------------------------
+def _pair_of(pairs_by_key, a, b):
+    if f"{a}:{b}" in pairs_by_key:
+        return {f"{a}:{b}": pairs_by_key[f"{a}:{b}"]}
+    if f"{b}:{a}" in pairs_by_key:
+        return {f"{b}:{a}": pairs_by_key[f"{b}:{a}"]}
+    return {}
+
+
+def find_duplicates(files_by_id):
+    """Map each redundant byte-identical file to the copy that represents it."""
+    first, duplicates = {}, {}
+    for fid in sorted(str(f) for f in files_by_id):
+        digest = files_by_id[fid].get("sha256")
+        if digest and digest in first:
+            duplicates[fid] = first[digest]
+        elif digest:
+            first[digest] = fid
+    return duplicates
+
+
 def recommend(files_by_id, pairs_by_key=None):
+    """Recommend a copy, judging byte-identical files once and larger scenes pair by pair."""
+    pairs_by_key = pairs_by_key or {}
+    files_by_id = {str(k): v for k, v in files_by_id.items()}
+
+    # Deleting either entry of a shared file would remove the only data.
+    shared = sorted(fid for fid, f in files_by_id.items() if f.get("same_file_as"))
+    if shared:
+        return {
+            "decision": "review_manually", "provisional": True, "preferred_file_id": None,
+            "reason_codes": ["same_physical_file"],
+            "warnings": [{"code": "same_physical_file", "file_id": fid} for fid in shared],
+            "untested_pairs": [], "evidence_links": [],
+        }
+
+    duplicates = find_duplicates(files_by_id)
+    unique = {fid: f for fid, f in files_by_id.items() if fid not in duplicates}
+    if duplicates and len(unique) == 1:
+        return {
+            "decision": "identical", "provisional": False,
+            "preferred_file_id": next(iter(unique)),
+            "reason_codes": ["verified_byte_identical"],
+            "warnings": [], "untested_pairs": [], "evidence_links": [],
+        }
+    pairs = {k: v for k, v in pairs_by_key.items() if all(p in unique for p in k.split(":"))}
+    result = _recommend_unique(unique, pairs)
+    if len(unique) > 2:
+        result = _recommend_from_pairs(unique, pairs, result)
+    if duplicates:
+        result["identical_copies"] = duplicates
+    return result
+
+
+def _recommend_from_pairs(files_by_id, pairs_by_key, overall):
+    """Pick the copy that no pair verdict speaks against. Every pair keeps its own safety rules."""
+    ids = sorted(files_by_id)
+    verdicts = {}
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            verdict = _recommend_unique({a: files_by_id[a], b: files_by_id[b]}, _pair_of(pairs_by_key, a, b))
+            verdicts[a, b] = verdicts[b, a] = verdict
+
+    def stands(fid):
+        return all(
+            verdicts[fid, other]["decision"] == "similar_in_samples"
+            or verdicts[fid, other].get("preferred_file_id") == fid
+            for other in ids if other != fid
+        )
+
+    best = [fid for fid in ids if stands(fid)]
+    if not best:
+        return overall
+    out = dict(overall)
+    out["provisional"] = any(verdicts[f, o]["provisional"] for f in best for o in ids if o != f)
+    if len(best) == 1:
+        codes = []
+        for other in ids:
+            if other != best[0]:
+                codes += [c for c in verdicts[best[0], other]["reason_codes"] if c not in codes]
+        out.update(decision="prefer_file", preferred_file_id=best[0], reason_codes=codes)
+        return out
+    sizes = {f: (files_by_id[f].get("probe") or {}).get("size") or 0 for f in best}
+    smaller = min(best, key=lambda f: (sizes[f], f))
+    out.update(
+        decision="similar_in_samples", preferred_file_id=None, candidate_file_ids=best,
+        smaller_file_id=smaller, space_saved_bytes=max(sizes.values()) - sizes[smaller],
+        reason_codes=["comparable_in_samples"] if len(best) == len(ids) else ["best_copies_similar"],
+    )
+    return out
+
+
+def _recommend_unique(files_by_id, pairs_by_key=None):
     """Deterministic recommendation engine following the 4 ordered rules.
 
     Rule 1 (unique content, unique tracks, uncertain/missing alignment, missing integrity)
@@ -1874,19 +2082,6 @@ def recommend(files_by_id, pairs_by_key=None):
             "evidence_links": evidence_links,
         }
 
-    # Exact byte equality (only when SHA-256 hashes were verified equal)
-    hashes = {fid: files_by_id[fid].get("sha256") for fid in file_ids}
-    if all(hashes.values()) and len(set(hashes.values())) == 1:
-        return {
-            "decision": "identical",
-            "provisional": False,
-            "preferred_file_id": file_ids[0],
-            "reason_codes": ["verified_byte_identical"],
-            "warnings": warnings,
-            "untested_pairs": untested_pairs,
-            "evidence_links": evidence_links,
-        }
-
     # Collect motion repeat evidence links
     for fid in file_ids:
         m = files_by_id[fid].get("motion") or {}
@@ -1937,8 +2132,6 @@ def recommend(files_by_id, pairs_by_key=None):
 
         edge_a, edge_b = pm_a.get("edge_energy") or 0.0, pm_b.get("edge_energy") or 0.0
         blk_a, blk_b = pm_a.get("blockiness_ratio") or 1.0, pm_b.get("blockiness_ratio") or 1.0
-        rms_diff = pic.get("luma_rms_diff") or 0.0
-
         # Motion winner (only when clearly different)
         motion_winner = None
         if rep_a is not None and rep_b is not None:
@@ -1947,23 +2140,33 @@ def recommend(files_by_id, pairs_by_key=None):
             elif rep_b <= 0.02 and rep_a >= 0.08:
                 motion_winner = b
 
-        # Picture quality winner (NEVER from resolution alone — guards against upscales!)
+        # Picture quality winner. Detail is measured at full size on a shared canvas, so an
+        # upscale scores like its source and resolution alone never decides.
+        def sharper(x, y):
+            return x >= y * DETAIL_WIN_RATIO and x - y >= 0.3
+
         picture_winner = None
         picture_reason = None
-        if blk_b - blk_a >= 0.15 and edge_a >= edge_b * 0.92 and rms_diff >= 2.0:
-            picture_winner, picture_reason = a, "cleaner_picture_less_blocking"
-        elif blk_a - blk_b >= 0.15 and edge_b >= edge_a * 0.92 and rms_diff >= 2.0:
-            picture_winner, picture_reason = b, "cleaner_picture_less_blocking"
-        elif px_a > px_b * 1.25:
-            if edge_a > edge_b * 1.08 and blk_a <= blk_b + 0.10 and rms_diff >= 2.0:
-                picture_winner, picture_reason = a, "higher_resolution_with_measured_detail"
-            else:
-                warnings.append({"code": "possible_upscale_no_detail_gain", "file_id": a})
-        elif px_b > px_a * 1.25:
-            if edge_b > edge_a * 1.08 and blk_b <= blk_a + 0.10 and rms_diff >= 2.0:
-                picture_winner, picture_reason = b, "higher_resolution_with_measured_detail"
-            else:
-                warnings.append({"code": "possible_upscale_no_detail_gain", "file_id": b})
+        picture_tradeoff = False
+        for fid, edge, other_edge, blk, other_blk, px, other_px in (
+            (a, edge_a, edge_b, blk_a, blk_b, px_a, px_b),
+            (b, edge_b, edge_a, blk_b, blk_a, px_b, px_a),
+        ):
+            if other_blk - blk >= 0.15:
+                if edge >= other_edge * 0.92:
+                    picture_winner, picture_reason = fid, "cleaner_picture_less_blocking"
+                else:
+                    picture_tradeoff = True
+            elif sharper(edge, other_edge):
+                if blk <= other_blk + 0.10:
+                    picture_winner = fid
+                    picture_reason = ("higher_resolution_with_measured_detail" if px > other_px * 1.25
+                                      else "more_measured_detail")
+                else:
+                    picture_tradeoff = True
+        for fid, px, other_px in ((a, px_a, px_b), (b, px_b, px_a)):
+            if px > other_px * 1.25 and picture_winner != fid and not picture_tradeoff:
+                warnings.append({"code": "possible_upscale_no_detail_gain", "file_id": fid})
 
         # Audio bandwidth trade-off
         aud = pair.get("audio") or {}
@@ -1976,6 +2179,17 @@ def recommend(files_by_id, pairs_by_key=None):
             audio_winner = b
 
         video_winner = motion_winner or picture_winner
+        if picture_tradeoff:
+            return {
+                "decision": "review_manually",
+                "provisional": any_unverified_full,
+                "preferred_file_id": None,
+                "reason_codes": ["detail_blocking_tradeoff"],
+                "warnings": warnings,
+                "untested_pairs": untested_pairs,
+                "evidence_links": evidence_links,
+            }
+
         if motion_winner and picture_winner and motion_winner != picture_winner:
             return {
                 "decision": "review_manually",
