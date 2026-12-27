@@ -3,17 +3,19 @@
 import concurrent.futures
 import contextlib
 import fcntl
+import itertools
 import json
 import os
 import re
 import sqlite3
 import sys
-import time
 import urllib.request
 from pathlib import Path
 
 import dispatch
-from scanner import LEVELS, Stopped, check
+from scanner import LEVELS, VERDICTS, VERSION, Stopped, check
+
+MAX_TRIES = 3
 
 DATA = Path(
     os.environ.get("SCENE_HEALTH_DATA")
@@ -59,15 +61,46 @@ def connect():
         status TEXT DEFAULT 'unchecked', level TEXT, detail TEXT, at REAL, duration REAL, checked INTEGER);
       CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT);
     """)
-    if not any(r["name"] == "playback" for r in db.execute("PRAGMA table_info(files)")):
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            if not any(
-                r["name"] == "playback" for r in db.execute("PRAGMA table_info(files)")
-            ):
-                db.execute("ALTER TABLE files ADD COLUMN playback TEXT")
+    if db.execute("PRAGMA user_version").fetchone()[0] < VERSION:
+        migrate(db)
     db.executescript(dispatch.SCHEMA)
     return db
+
+
+def migrate(db):
+    """Keep passed Deep and Quick checks. Everything else needs the new scanner."""
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("PRAGMA user_version").fetchone()[0] >= VERSION:
+            return
+        if db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
+            with (
+                contextlib.closing(sqlite3.connect(DATA / "health.sqlite")) as source,
+                contextlib.closing(
+                    sqlite3.connect(DATA / "health-before-0.0.7.sqlite")
+                ) as backup,
+            ):
+                source.backup(backup)
+        have = {r["name"] for r in db.execute("PRAGMA table_info(files)")}
+        for name, kind in (
+            ("damage", "TEXT"),
+            ("ignored", "INTEGER NOT NULL DEFAULT 0"),
+            ("tries", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in have:
+                db.execute(f"ALTER TABLE files ADD COLUMN {name} {kind}")
+        db.execute("CREATE INDEX IF NOT EXISTS scenes ON files(scene)")
+        db.execute(
+            "UPDATE files SET status='fine' WHERE status='healthy' AND level IN ('quick','deep')"
+        )
+        db.execute(
+            """UPDATE files SET detail='Needs a new check. Before 0.0.7 this was '
+                 || CASE status WHEN 'healthy' THEN 'healthy.' ELSE status || ' · '
+                 || coalesce(detail,'') END,
+                 status='unchecked',level=NULL,at=NULL
+               WHERE status IN ('healthy','corrupted','suspicious')"""
+        )
+        db.execute(f"PRAGMA user_version={VERSION}")
 
 
 def state(db, **values):
@@ -144,14 +177,22 @@ def fingerprint(path):
         return None
 
 
-IMPACTS = ("severe", "degraded", "minor")
-IMPACT_SQL = "json_extract(playback,'$.impact')"
+def matching(args):
+    """Rows for the chosen verdict and search text. Ignored files stay apart."""
+    status = args.get("status")
+    where = " WHERE instr(lower(path), lower(?)) AND ignored=?"
+    params = [str(args.get("search") or ""), int(status == "ignored")]
+    if status and status != "ignored":
+        where += " AND status=?"
+        params.append(status)
+    return where, params
 
 
 def public_row(row):
     data = dict(row)
-    if data["playback"]:
-        data["playback"] = json.loads(data["playback"])
+    data.pop("playback", None)
+    if data["damage"]:
+        data["damage"] = json.loads(data["damage"])
     return data
 
 
@@ -161,11 +202,7 @@ def scan(db, query, args, stop, gpu=False):
     if mode == "category":
         category = args.get("category")
         mode = args.get("level")
-        if (
-            category
-            not in (*IMPACTS, "corrupted", "suspicious", "healthy", "unchecked")
-            or mode not in LEVELS
-        ):
+        if category not in (*VERDICTS, "ignored") or mode not in LEVELS:
             raise ValueError("Invalid scan category or level")
     config = query(CONFIG)["configuration"]
     settings = (config["plugins"] or {}).get("sceneHealth") or {}
@@ -189,9 +226,7 @@ def scan(db, query, args, stop, gpu=False):
     files = inventory(query, config["general"], settings.get("discover"), scene, stop)
     old = {
         r["path"]: r
-        for r in db.execute(
-            f"SELECT path,stamp,status,level,{IMPACT_SQL} AS impact FROM files"
-        )
+        for r in db.execute("SELECT path,stamp,status,level,ignored,tries FROM files")
     }
     # Snapshot the status before any results change. Never prune unrelated
     # inventory rows when a scan is restricted to a category.
@@ -199,7 +234,8 @@ def scan(db, query, args, stop, gpu=False):
         files = {
             p: ids
             for p, ids in files.items()
-            if p in old and category in (old[p]["status"], old[p]["impact"])
+            if p in old
+            and category == ("ignored" if old[p]["ignored"] else old[p]["status"])
         }
     jobs = []
     rows = []
@@ -211,7 +247,8 @@ def scan(db, query, args, stop, gpu=False):
         same = prev and stamp and stamp == prev["stamp"]
         cached = (
             same
-            and prev["status"] != "unchecked"
+            and prev["level"]
+            and (prev["status"] != "unchecked" or prev["tries"] >= MAX_TRIES)
             and LEVELS.index(prev["level"]) >= LEVELS.index(mode)
         )
         if category:
@@ -221,7 +258,8 @@ def scan(db, query, args, stop, gpu=False):
             # the healthy library when a deeper level is selected.
             if (
                 same
-                and prev["status"] in ("corrupted", "suspicious")
+                and prev["status"] in ("broken", "glitchy")
+                and not prev["ignored"]
                 and LEVELS.index(prev["level"]) <= LEVELS.index(mode)
             ):
                 jobs.append((path, stamp))
@@ -241,7 +279,7 @@ def scan(db, query, args, stop, gpu=False):
         )
         db.executemany(
             """UPDATE files SET stamp=?,status='unchecked',level=NULL,detail=NULL,
-                        at=NULL,duration=NULL,checked=NULL,playback=NULL WHERE path=?""",
+                        at=NULL,duration=NULL,checked=NULL,damage=NULL,ignored=0,tries=0 WHERE path=?""",
             [
                 (stamp, p)
                 for p, _, _, stamp in rows
@@ -271,27 +309,22 @@ def scan(db, query, args, stop, gpu=False):
 
     done = 0
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        for i in range(0, len(jobs), workers):
+        # Refill each slot as it frees up, so one slow file holds up no others.
+        waiting = iter(jobs)
+        active = {}
+        while True:
             if stop():
                 raise Stopped()
-            batch = jobs[i : i + workers]
-            for (path, stamp), r in zip(batch, pool.map(work, batch)):
+            for job in itertools.islice(waiting, workers - len(active)):
+                active[pool.submit(work, job)] = job
+            if not active:
+                break
+            for future in concurrent.futures.wait(
+                active, return_when=concurrent.futures.FIRST_COMPLETED
+            ).done:
+                path, _ = active.pop(future)
                 with db:
-                    db.execute(
-                        """UPDATE files SET status=?, level=?, detail=?, at=?, duration=?, checked=?, playback=?
-                               WHERE path=? AND stamp IS ?""",
-                        (
-                            r["status"],
-                            mode,
-                            r["detail"],
-                            r.get("at"),
-                            r.get("duration"),
-                            int(time.time()),
-                            dispatch.playback_json(r),
-                            path,
-                            stamp,
-                        ),
-                    )
+                    dispatch.store(db, path, mode, future.result())
                 done += 1
                 state(db, done=done)
     state(db, message=f"Finished · {mode}")
@@ -303,51 +336,53 @@ def report(db, args):
     with (DATA / "scan.lock").open("a") as handle:
         info["running"] = locked(handle)
     dispatch.describe(db, info)
-    counts = dict(db.execute("SELECT status,count(*) FROM files GROUP BY status"))
+    verdict = "CASE WHEN ignored THEN 'ignored' ELSE status END"
+    counts = dict(db.execute(f"SELECT {verdict},count(*) FROM files GROUP BY 1"))
     # Scope counts cover all pages, regardless of the text search.
     root = str(args.get("desktop") or "").rstrip("/") + "/"
     levels = {}
     for status, level, count in db.execute(
-        "SELECT status,level,count(*) FROM files WHERE substr(path,1,length(?))=? GROUP BY status,level",
+        f"SELECT {verdict},level,count(*) FROM files WHERE substr(path,1,length(?))=? GROUP BY 1,2",
         (root, root),
     ):
         levels.setdefault(status, {})[level or "none"] = count
-    impacts = {}
-    for impact, level, count in db.execute(
-        f"SELECT {IMPACT_SQL},level,count(*) FROM files WHERE playback IS NOT NULL GROUP BY 1,2"
-    ):
-        if impact in IMPACTS:
-            impacts[impact] = impacts.get(impact, 0) + count
-    for impact, level, count in db.execute(
-        f"SELECT {IMPACT_SQL},level,count(*) FROM files WHERE playback IS NOT NULL AND substr(path,1,length(?))=? GROUP BY 1,2",
-        (root, root),
-    ):
-        if impact in IMPACTS:
-            levels.setdefault(impact, {})[level] = count
-    where = " WHERE instr(lower(path), lower(?))"
-    params = [str(args.get("search") or "")]
-    if args.get("status"):
-        where += (
-            f" AND {IMPACT_SQL}=?" if args["status"] in IMPACTS else " AND status=?"
-        )
-        params.append(args["status"])
+    where, params = matching(args)
     total = db.execute("SELECT count(*) FROM files" + where, params).fetchone()[0]
+    # Files that do not open at all come first, then the most damaged.
     rows = db.execute(
-        "SELECT * FROM files"
+        """SELECT *,(SELECT o.path FROM files o WHERE o.scene=files.scene
+             AND o.path<>files.path AND o.status='fine' AND o.level<>'quick' LIMIT 1) AS good
+           FROM files"""
         + where
-        + f""" ORDER BY CASE {IMPACT_SQL} WHEN 'severe' THEN 0 WHEN 'degraded' THEN 1
-        WHEN 'minor' THEN 3 ELSE 2 END, CASE status WHEN 'corrupted' THEN 0
-        WHEN 'suspicious' THEN 1 WHEN 'unchecked' THEN 2 ELSE 3 END, path LIMIT 50 OFFSET ?""",
+        + """ ORDER BY CASE status WHEN 'broken' THEN 0 WHEN 'glitchy' THEN 1
+             WHEN 'unchecked' THEN 2 ELSE 3 END,
+             coalesce(json_extract(damage,'$.lost'),1e9) DESC, path LIMIT 50 OFFSET ?""",
         params + [max(0, int(args.get("offset", 0)))],
     )
     return {
         "info": info,
         "counts": counts,
         "levels": levels,
-        "impacts": impacts,
         "total": total,
-        "rows": [public_row(r) for r in rows],
+        "rows": [dict(public_row(r), stuck=r["tries"] >= MAX_TRIES) for r in rows],
     }
+
+
+def select(db, args):
+    """Every matching file, for bulk actions beyond the visible page."""
+    where, params = matching(args)
+    rows = db.execute("SELECT path,scene FROM files" + where, params)
+    return {"files": [dict(r) for r in rows]}
+
+
+def ignore(db, args):
+    value = int(bool(args.get("value", True)))
+    with db:
+        db.executemany(
+            "UPDATE files SET ignored=? WHERE path=?",
+            [(value, str(p)) for p in args["paths"]],
+        )
+    return {"ok": True}
 
 
 def handle(payload, *, query=None, gpu=False):
@@ -357,6 +392,10 @@ def handle(payload, *, query=None, gpu=False):
     with contextlib.closing(connect()) as db:
         if mode == "report":
             return report(db, args)
+        if mode == "select":
+            return select(db, args)
+        if mode == "ignore":
+            return ignore(db, args)
         if mode in ("claim", "renew", "finish"):
             return dispatch.operation(db, args, fingerprint)
         if mode == "stop":

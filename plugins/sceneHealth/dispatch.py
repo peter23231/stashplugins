@@ -6,6 +6,8 @@ import secrets
 import time
 from pathlib import PurePosixPath
 
+from scanner import MAX_SPANS, VERDICTS, VERSION, Stopped
+
 LEASE = 90
 ONLINE = 45
 SCHEMA = """
@@ -27,8 +29,6 @@ def enqueue(db, root, mode, jobs, stop):
     with db:
         db.execute("BEGIN IMMEDIATE")
         if stop():
-            from scanner import Stopped
-
             raise Stopped()
         db.executemany(
             "INSERT INTO pending(path,root,level) VALUES(?,?,?)",
@@ -61,6 +61,7 @@ def describe(db, info):
             "SELECT root,gpu FROM desktops WHERE seen>=? ORDER BY root", (now - ONLINE,)
         )
     ]
+    info["outdated"] = now - info.get("outdated", 0) < ONLINE
     job = current(db)
     if job:
         info["running"] = True
@@ -80,52 +81,64 @@ def stop_queue(db):
             update(db, message="Desktop stopped · run again to resume")
 
 
-def playback_json(result):
-    evidence = result.get("playback")
-    if not evidence or result["status"] not in ("corrupted", "suspicious"):
+def number(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def damage_json(result):
+    damage = result.get("damage")
+    if not damage or result["status"] not in ("broken", "glitchy"):
         return None
-    if not isinstance(evidence, dict) or evidence.get("impact") not in (
-        "minor",
-        "degraded",
-        "severe",
-        "unknown",
+    if not isinstance(damage, dict):
+        raise TypeError("Invalid damage report")
+    spans = damage.get("spans")
+    if (
+        not number(damage.get("lost"))
+        or type(damage.get("count")) is not int
+        or not isinstance(spans, list)
+        or not 0 < len(spans) <= MAX_SPANS
+        or not all(
+            isinstance(s, list) and len(s) == 2 and all(map(number, s)) for s in spans
+        )
     ):
-        raise ValueError("Invalid playback rating")
-    samples = evidence.get("samples", [])
-    if not isinstance(samples, list) or len(samples) > 5:
-        raise ValueError("Invalid recovery samples")
-    for sample in samples:
-        if (
-            not isinstance(sample, dict)
-            or type(sample.get("ok")) is not bool
-            or type(sample.get("at")) not in (int, float)
-        ):
-            raise ValueError("Invalid recovery sample")
-    times = [evidence.get("continuous"), evidence.get("seek")] + [
-        s["at"] for s in samples
-    ]
-    if any(
-        t is not None and (type(t) not in (int, float) or not math.isfinite(t) or t < 0)
-        for t in times
-    ):
-        raise ValueError("Invalid playback time")
-    encoded = json.dumps(evidence, allow_nan=False)
-    if len(encoded) > 2048:
-        raise ValueError("Playback evidence too large")
-    return encoded
+        raise ValueError("Invalid damage report")
+    return json.dumps({k: damage[k] for k in ("lost", "count", "spans")})
 
 
 def validate(result):
     status = result["status"]
-    if status not in ("corrupted", "suspicious", "healthy", "unchecked"):
+    if status not in VERDICTS:
         raise ValueError("Invalid status")
     for key in ("at", "duration"):
         n = result.get(key)
-        if n is not None and (
-            type(n) not in (int, float) or not math.isfinite(n) or n < 0
-        ):
+        if n is not None and not number(n):
             raise ValueError("Invalid time")
     return status, str(result["detail"])[:500], result.get("at"), result.get("duration")
+
+
+def store(db, path, level, result):
+    status, detail, at, duration = validate(result)
+    # Count only failures of the check itself, not of the desktop connection.
+    failed = int(status == "unchecked" and bool(result.get("level")))
+    db.execute(
+        """UPDATE files SET
+             ignored=CASE WHEN ?='broken' AND status<>'broken' THEN 0 ELSE ignored END,
+             tries=CASE WHEN ?='unchecked' THEN tries+? ELSE 0 END,
+             status=?,level=?,detail=?,at=?,duration=?,checked=?,damage=? WHERE path=?""",
+        (
+            status,
+            status,
+            failed,
+            status,
+            level,
+            detail,
+            at,
+            duration,
+            int(time.time()),
+            damage_json(result),
+            path,
+        ),
+    )
 
 
 def operation(db, args, fingerprint):
@@ -139,6 +152,13 @@ def operation(db, args, fingerprint):
         raise ValueError("Invalid desktop root")
     mode = args["mode"]
     now = int(time.time())
+    if args.get("version") != VERSION:
+        with db:
+            update(db, outdated=now)
+        raise ValueError(
+            "Desktop worker and Stash plugin versions differ. Copy the current "
+            "sceneHealth folder to the desktop and restart worker.py."
+        )
     with db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("DELETE FROM desktops WHERE seen<?", (now - 86400,))
@@ -168,28 +188,13 @@ def operation(db, args, fingerprint):
         if mode == "renew":
             db.execute("UPDATE pending SET expires=? WHERE path=?", (now + LEASE, path))
         elif mode == "finish":
-            status, detail, at, duration = validate(args["result"])
+            result = args["result"]
             if not row["stamp"] or fingerprint(path) != row["stamp"]:
-                status, detail, at, duration = (
-                    "unchecked",
-                    "File missing or changed on server",
-                    None,
-                    None,
-                )
-            db.execute(
-                """UPDATE files SET status=?,level=?,detail=?,at=?,duration=?,checked=?,playback=?
-                       WHERE path=?""",
-                (
-                    status,
-                    row["level"],
-                    detail,
-                    at,
-                    duration,
-                    now,
-                    playback_json(args["result"]) if status != "unchecked" else None,
-                    path,
-                ),
-            )
+                result = {
+                    "status": "unchecked",
+                    "detail": "File missing or changed on server",
+                }
+            store(db, path, row["level"], result)
             db.execute("DELETE FROM pending WHERE path=?", (path,))
             db.execute(
                 "UPDATE state SET value=CAST(value AS INTEGER)+1 WHERE key='done'"

@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 import stash_config
-from scanner import LEVELS, Stopped, check
+from scanner import LEVELS, VERSION, Stopped, check
 
 
 class AuthenticationError(Exception):
@@ -34,7 +34,13 @@ class Client:
         payload = {
             "query": 'mutation($a:Map){runPluginOperation(plugin_id:"sceneHealth",args:$a)}',
             "variables": {
-                "a": {"mode": mode, "root": self.root, "gpu": self.gpu, **values}
+                "a": {
+                    "mode": mode,
+                    "root": self.root,
+                    "gpu": self.gpu,
+                    "version": VERSION,
+                    **values,
+                }
             },
         }
         req = urllib.request.Request(

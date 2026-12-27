@@ -11,6 +11,17 @@ import backend
 import scanner
 
 
+def encode(path, *options, seconds=26):
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-y"]
+        + ["-f", "lavfi", "-i", "testsrc2=size=480x270:rate=24"]
+        + ["-f", "lavfi", "-i", "sine=frequency=880", "-t", str(seconds)]
+        + ["-c:v", "libx264", "-preset", "ultrafast", "-g", "24", *options]
+        + ["-c:a", "libmp3lame" if path.suffix == ".avi" else "aac", path],
+        check=True,
+    )
+
+
 class MediaTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -63,27 +74,108 @@ class MediaTest(unittest.TestCase):
     def test_clean(self):
         for mode in scanner.LEVELS:
             r = scanner.check(self.source, mode)
-            self.assertEqual(r["status"], "healthy", r)
+            self.assertEqual(r["status"], "fine", r)
+            self.assertNotIn("damage", r)
+
+    def test_open_gop(self):
+        for suffix in ("mp4", "mkv", "ts"):
+            file = self.root / f"open.{suffix}"
+            encode(file, "-x264-params", "open-gop=1:keyint=100:bframes=3")
+            for mode in ("smart", "deep"):
+                r = scanner.check(file, mode)
+                self.assertEqual(r["status"], "fine", (suffix, mode, r))
 
     def test_opaque_trailer(self):
         file = self.root / "trailer.mp4"
         file.write_bytes(self.source.read_bytes() + b"TAG junk" * 12)
-        self.assertEqual(scanner.check(file, "smart")["status"], "healthy")
+        self.assertEqual(scanner.check(file, "smart")["status"], "fine")
 
-    def test_timestamp_warning(self):
-        import io
+    def test_locates_damage(self):
+        """Smart and Deep find 15% destroyed between the old sample windows."""
+        import random
 
-        warning = b"[null @ 0xabc] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 10 >= 10\n"
-        self.assertEqual(
-            scanner.read_errors(io.BytesIO(warning * 100), 0), scanner.OUTPUT_WARNING
+        for suffix in ("mp4", "mkv", "ts", "avi"):
+            clean = self.root / f"clean.{suffix}"
+            encode(clean, seconds=60)
+            raw = clean.read_bytes()
+            start, size = len(raw) * 55 // 100, len(raw) * 15 // 100
+            for kind, junk in (
+                ("random", random.Random(1).randbytes(size)),
+                ("zeros", bytes(size)),
+            ):
+                file = self.root / f"{kind}.{suffix}"
+                file.write_bytes(raw[:start] + junk + raw[start + size :])
+                for mode in ("smart", "deep"):
+                    with self.subTest(suffix=suffix, kind=kind, mode=mode):
+                        r = scanner.check(file, mode)
+                        self.assertEqual(r["status"], "broken", r)
+                        self.assertAlmostEqual(r["damage"]["lost"], 9, delta=4)
+                        # AVI has no timestamps, so without a decoding error
+                        # only the amount is known.
+                        if (suffix, mode) != ("avi", "smart"):
+                            self.assertAlmostEqual(r["at"], 33, delta=3)
+
+    def test_timeline_parsing(self):
+        def read(*lines):
+            return scanner.Timeline(1).read([*lines, 0])
+
+        packet = "0,  {0},  {0},  1,  9, 0x0000abcd"
+        clean = read(
+            "#tb 0: 1/1",
+            packet.format(4),
+            "[h264 @ 0x1] [error] co located POCs unavailable",
+            "[h264 @ 0x1] [error] mmco: unref short failure",
+            "[null @ 0x1] [error] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 10 >= 10",
+            "[mpegts @ 0x1] [warning] changing packet size to 204",
         )
-        self.assertIn(
-            "Invalid NAL",
-            scanner.read_errors(io.BytesIO(warning * 100 + b"Invalid NAL"), 0),
+        self.assertFalse(clean.errors)
+        self.assertEqual(clean.video, {4})
+        # A packet can land in the middle of a message.
+        mixed = read(
+            "#tb 0: 1/1",
+            packet.format(7),
+            "[h264 @ 0x1] " + packet.format(8) + "[error] bad slice",
         )
-        self.assertNotEqual(
-            scanner.read_errors(io.BytesIO(warning), 1), scanner.OUTPUT_WARNING
-        )
+        self.assertEqual(mixed.errors, {8: 1})
+        self.assertEqual(mixed.text(), "bad slice")
+
+    def test_silent_gaps(self):
+        """Slideshows and late audio are not damage unless an error borders them."""
+        line = scanner.Timeline(1)
+        line.code = 0
+        line.video = {0, 10, 20, 29}
+        line.audio = set(range(30))
+        line.last = {0: 29.9, 1: 30}
+        self.assertEqual(scanner.damage(line, 30, True, "mp4"), [])
+        line.errors[11] = 1
+        self.assertEqual(scanner.damage(line, 30, True, "mp4"), [[1, 20]])
+        line.errors.clear()
+        line.audio -= set(range(12, 18))
+        self.assertEqual(scanner.damage(line, 30, True, "mp4"), [[12, 18]])
+        self.assertEqual(scanner.damage(line, 90, True, "mp4")[-1], [30, 90])
+
+    def test_unreadable_is_not_broken(self):
+        for text in ("Input/output error", "Unrecognized option 'autoscale'."):
+            with patch.object(
+                scanner, "lines", return_value=[f"[in @ 0x1] [error] {text}", 1]
+            ):
+                r = scanner.check(self.source, "smart")
+                self.assertEqual(r["status"], "unchecked", r)
+        with patch.object(scanner, "lines", side_effect=TimeoutError("No progress")):
+            self.assertEqual(scanner.check(self.source, "deep")["status"], "unchecked")
+
+    def test_only_silence_times_out(self):
+        script = "import time\nfor i in range(6): print(i, flush=True); time.sleep(.3)"
+        cmd = [sys.executable, "-c", script]
+        self.assertEqual(len(list(scanner.lines(cmd, lambda: False, 1))), 7)
+        with self.assertRaises(TimeoutError):
+            list(
+                scanner.lines(
+                    [sys.executable, "-c", "input = __import__('time').sleep(9)"],
+                    lambda: False,
+                    0.5,
+                )
+            )
 
     def test_isolation(self):
         import worker
@@ -103,59 +195,36 @@ class MediaTest(unittest.TestCase):
             worker.isolated_check(job, self.root, "/media", 1, False, lambda: False)[
                 "status"
             ],
-            "healthy",
+            "fine",
         )
 
     def test_bad_tail(self):
-        self.assertEqual(scanner.check(self.cut, "quick")["status"], "corrupted")
+        self.assertEqual(scanner.check(self.cut, "quick")["status"], "broken")
         missing = self.source.stat().st_size - self.cut.stat().st_size
         self.assertIn(f"{missing:,} bytes", scanner.check(self.cut, "quick")["detail"])
-        self.assertEqual(scanner.check(self.zeros, "quick")["status"], "healthy")
+        self.assertEqual(scanner.check(self.zeros, "quick")["status"], "fine")
         for path in [self.cut, self.zeros]:
             for mode in ["smart", "deep"]:
                 r = scanner.check(path, mode)
-                self.assertEqual(r["status"], "corrupted", r)
-                self.assertIsNotNone(r["at"], r)
+                self.assertEqual(r["status"], "broken", r)
                 self.assertGreater(r["at"], 15, r)
+                self.assertGreater(r["damage"]["spans"][-1][1], 25, r)
 
-    def test_motion_after_error(self):
-        finding = scanner.check(self.middle, "deep")
-        self.assertTrue(finding["playback"]["samples"][-1]["ok"])
-        self.assertIsNotNone(finding["playback"]["continuous"])
-        self.assertIsNone(scanner.check(self.cut, "deep")["playback"]["continuous"])
-
-    def test_recovery_patterns(self):
-        def assess(crossing, later):
-            with patch.object(
-                scanner,
-                "playback_window",
-                side_effect=[(crossing, True)]
-                + [([good] * 10, not good) for good in later],
-            ):
-                return scanner.assess_playback(
-                    "synthetic", 10, 200, True, 2, lambda: False, "deep"
-                )
-
-        resumed = assess([True] * 10 + [False] * 8 + [True] * 32, [True] * 5)
-        self.assertEqual(resumed["outcome"], "resumed")
-        self.assertEqual(resumed["continuous"], 14)
-        self.assertEqual(resumed["impact"], "degraded")
-        seek = assess([True] * 10 + [False] * 40, [True] * 5)
-        self.assertIsNone(seek["continuous"])
-        self.assertEqual(seek["seek"], 30)
-        self.assertEqual(seek["outcome"], "seek")
-        recurring = assess([True] * 50, [True, False, False, False, True])
-        self.assertEqual(recurring["impact"], "severe")
-        self.assertEqual(recurring["outcome"], "recurring")
-        self.assertEqual(assess([False] * 50, [False] * 5)["outcome"], "none")
-        self.assertEqual(assess([True] * 50, [True] * 5)["impact"], "minor")
-
-    def test_audio_alone_is_not_recovery(self):
-        packets = "#tb 0: 1/2\n#tb 1: 1/2\n0,0,0,1,4,0\n1,0,0,1,4,0\n1,1,1,1,4,0\n"
-        self.assertEqual(scanner.sample_coverage(packets, 1, True), [True, False])
+    def test_cut_avi(self):
+        clean = self.root / "whole.avi"
+        encode(clean)
+        self.assertEqual(scanner.check(clean, "smart")["status"], "fine")
+        raw = clean.read_bytes()
+        file = self.root / "cut.avi"
+        file.write_bytes(raw[: len(raw) * 7 // 10])
+        for mode in scanner.LEVELS:
+            self.assertEqual(scanner.check(file, mode)["status"], "broken")
 
     def test_middle(self):
-        self.assertEqual(scanner.check(self.middle, "deep")["status"], "corrupted")
+        for mode in ("smart", "deep"):
+            r = scanner.check(self.middle, mode)
+            self.assertIn(r["status"], ("glitchy", "broken"), r)
+            self.assertLess(r["damage"]["spans"][-1][1], 15, r)
 
     def test_stop(self):
         with self.assertRaises(scanner.Stopped):
@@ -199,14 +268,16 @@ class BackendTest(unittest.TestCase):
         return {"findScenes": {"count": 1, "scenes": [self.scene]}}
 
     def call(self, mode="report", **kw):
+        if mode in ("claim", "renew", "finish"):
+            kw.setdefault("version", scanner.VERSION)
         return backend.handle({"server_connection": {}, "args": {"mode": mode, **kw}})
 
-    @patch.object(backend, "check", return_value={"status": "healthy", "detail": "ok"})
+    @patch.object(backend, "check", return_value={"status": "fine", "detail": "ok"})
     def test_cache_and_discovery(self, check):
         self.call("deep")
         self.call("smart")
         self.assertEqual(check.call_count, 2)
-        self.assertEqual(self.call()["counts"], {"healthy": 2})
+        self.assertEqual(self.call()["counts"], {"fine": 2})
         self.assertEqual(self.call(search="a.mp4")["rows"][0]["scene"], "22")
         self.path.write_bytes(b"changed")
         self.call("smart")
@@ -221,13 +292,13 @@ class BackendTest(unittest.TestCase):
     @patch.object(
         backend,
         "check",
-        side_effect=[RuntimeError("bad"), {"status": "healthy", "detail": "ok"}],
+        side_effect=[RuntimeError("bad"), {"status": "fine", "detail": "ok"}],
     )
     def test_errors_continue(self, check):
         self.call("smart")
-        self.assertEqual(self.call()["counts"], {"unchecked": 1, "healthy": 1})
+        self.assertEqual(self.call()["counts"], {"unchecked": 1, "fine": 1})
 
-    @patch.object(backend, "check", return_value={"status": "healthy", "detail": "ok"})
+    @patch.object(backend, "check", return_value={"status": "fine", "detail": "ok"})
     def test_hook(self, check):
         self.call("import", hookContext={"id": "22"})
         self.assertFalse(check.called)
@@ -241,40 +312,108 @@ class BackendTest(unittest.TestCase):
         self.assertFalse(self.call()["info"]["running"])
         self.assertEqual(self.call()["counts"], {"unchecked": 2})
 
-    def test_remote_recovery_and_severity_scope(self):
+    def test_remote_damage(self):
         root = str(self.path.parent)
         self.call("claim", root=root)
         self.call("deep", desktop=root)
-        evidence = {
-            "impact": "degraded",
-            "outcome": "resumed",
-            "continuous": 13.2,
-            "samples": [{"at": 30, "ok": True, "errors": False}],
-        }
-        for i in range(2):
-            job = self.call("claim", root=root)
-            finding = {
-                "status": "corrupted",
-                "detail": "fault",
-                "playback": evidence if not i else None,
-            }
-            self.call("finish", root=root, token=job["token"], result=finding)
-        report = self.call(status="degraded")
-        self.assertEqual(report["total"], 1)
-        self.assertEqual(report["counts"], {"corrupted": 2})
-        self.assertEqual(report["impacts"], {"degraded": 1})
-        self.assertEqual(report["rows"][0]["playback"], evidence)
-        with patch.object(
-            backend, "check", return_value={"status": "healthy", "detail": "ok"}
-        ) as check:
-            self.call("category", category="degraded", level="deep")
-            check.assert_called_once()
-            self.assertEqual(self.call()["impacts"], {})
-        with patch.object(
-            backend, "check", return_value=finding | {"playback": evidence}
+        damage = {"lost": 90.0, "count": 1, "spans": [[328.0, 418.0]]}
+        job = self.call("claim", root=root)
+        finding = {"status": "broken", "level": "deep", "detail": "fault"}
+        for bad in (
+            {"lost": -1, "count": 1, "spans": [[1, 2]]},
+            {"lost": 1, "count": 1, "spans": [["<b>", 2]]},
+            {"lost": 1, "count": 99, "spans": [[1, 2]] * 99},
         ):
-            self.call("category", category="corrupted", level="deep")
-            self.assertEqual(self.call()["impacts"], {"degraded": 1})
+            with self.assertRaises(ValueError):
+                self.call(
+                    "finish",
+                    root=root,
+                    token=job["token"],
+                    result=finding | {"damage": bad},
+                )
+        self.call(
+            "finish", root=root, token=job["token"], result=finding | {"damage": damage}
+        )
+        self.assertEqual(self.call(status="broken")["rows"][0]["damage"], damage)
+
+    def test_old_worker_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "restart worker.py"):
+            self.call("claim", root=str(self.path.parent), version=None)
+        info = self.call()["info"]
+        self.assertTrue(info["outdated"])
+        self.assertEqual(info["desktops"], [])
+
+    def test_ignore(self):
+        glitch = {"status": "glitchy", "level": "smart", "detail": "x"}
+        with patch.object(backend, "check", return_value=glitch):
+            self.call("smart")
+        path = str(self.path)
+        self.call("ignore", paths=[path], value=True)
+        report = self.call()
+        self.assertEqual(report["counts"], {"glitchy": 1, "ignored": 1})
+        self.assertNotIn(path, [r["path"] for r in report["rows"]])
+        self.assertEqual(self.call(status="ignored")["rows"][0]["path"], path)
+        self.assertEqual(len(self.call("select", status="glitchy")["files"]), 1)
+        with patch.object(backend, "check", return_value=glitch) as check:
+            self.call("deep", flagged=True)
+            check.assert_called_once()
+            self.call("deep")
+        self.assertEqual(self.call()["counts"]["ignored"], 1)
+        # Worse news and new content both bring a file back.
+        with patch.object(backend, "check", return_value=glitch | {"status": "broken"}):
+            self.call("category", category="ignored", level="deep")
+        self.assertEqual(self.call()["counts"], {"glitchy": 1, "broken": 1})
+        self.call("ignore", paths=[path], value=True)
+        self.path.write_bytes(b"replaced")
+        with patch.object(backend, "check", return_value=glitch):
+            self.call("smart")
+        self.assertEqual(self.call()["counts"], {"glitchy": 2})
+
+    def test_good_copy(self):
+        other = str(self.path.with_name("b.mp4"))
+        self.scene["files"].append({"path": other, "id": "32"})
+
+        def verdict(path, level, *args, **kwargs):
+            status = "broken" if path == str(self.path) else "fine"
+            return {"status": status, "level": level, "detail": ""}
+
+        with patch.object(backend, "check", side_effect=verdict):
+            self.call("quick")
+            self.assertIsNone(self.call(status="broken")["rows"][0]["good"])
+            self.call("smart")
+        self.assertEqual(self.call(status="broken")["rows"][0]["good"], other)
+        self.assertIsNone(self.call(status="fine")["rows"][0]["good"])
+
+    def test_gives_up_after_three_tries(self):
+        failed = {"status": "unchecked", "level": "deep", "detail": "stuck"}
+        with patch.object(backend, "check", return_value=failed) as check:
+            for _ in range(5):
+                self.call("deep")
+            self.assertEqual(check.call_count, 6)
+            self.assertTrue(self.call()["rows"][0]["stuck"])
+            self.call("category", category="unchecked", level="deep")
+            self.assertEqual(check.call_count, 8)
+
+    def test_slow_file_holds_up_no_others(self):
+        import threading
+
+        self.cfg["plugins"]["sceneHealth"]["workers"] = 2
+        for name in "cde":
+            self.path.with_name(name + ".mp4").write_bytes(b"synthetic")
+        others = threading.Semaphore(0)
+
+        def slow(path, *args, **kwargs):
+            if path == str(self.path):
+                for _ in range(4):
+                    if not others.acquire(timeout=5):
+                        return {"status": "unchecked", "detail": "blocked"}
+            else:
+                others.release()
+            return {"status": "fine", "detail": ""}
+
+        with patch.object(backend, "check", side_effect=slow):
+            self.call("smart")
+        self.assertEqual(self.call()["counts"], {"fine": 5})
 
     def test_legacy_migration(self):
         import sqlite3
@@ -284,36 +423,49 @@ class BackendTest(unittest.TestCase):
         db.execute(
             "CREATE TABLE files(path TEXT PRIMARY KEY,scene TEXT,fid TEXT,stamp TEXT,status TEXT,level TEXT,detail TEXT,at REAL,duration REAL,checked INTEGER)"
         )
-        db.execute(
-            "INSERT INTO files(path,status,level) VALUES('/legacy.mp4','suspicious','deep')"
+        db.executemany(
+            "INSERT INTO files(path,status,level,detail) VALUES(?,?,?,?)",
+            [
+                ("/a.mp4", "suspicious", "deep", "seek"),
+                ("/b.mp4", "healthy", "deep", "ok"),
+                ("/c.mp4", "healthy", "smart", "ok"),
+                ("/d.mp4", "unchecked", None, None),
+            ],
         )
         db.commit()
         db.close()
-        self.assertIsNone(self.call()["rows"][0]["playback"])
-        self.assertEqual(self.call()["counts"], {"suspicious": 1})
+        for _ in range(2):
+            self.assertEqual(self.call()["counts"], {"fine": 1, "unchecked": 3})
+        self.assertIn(
+            "suspicious · seek", self.call(search="a.mp4")["rows"][0]["detail"]
+        )
+        db = sqlite3.connect(backend.DATA / "health-before-0.0.7.sqlite")
+        self.assertEqual(
+            db.execute("SELECT count(*) FROM files WHERE status='healthy'").fetchone(),
+            (2,),
+        )
+        db.close()
 
     def test_category_scan(self):
         def initial(path, *args, **kwargs):
             return {
-                "status": "corrupted" if path == str(self.path) else "suspicious",
+                "status": "broken" if path == str(self.path) else "glitchy",
                 "detail": "first",
             }
 
         with patch.object(backend, "check", side_effect=initial):
             self.call("deep")
-        original = self.call(status="suspicious")["rows"]
-        self.assertEqual(
-            self.call(search="not-found")["levels"]["corrupted"], {"deep": 1}
-        )
+        original = self.call(status="glitchy")["rows"]
+        self.assertEqual(self.call(search="not-found")["levels"]["broken"], {"deep": 1})
         with patch.object(
-            backend, "check", return_value={"status": "healthy", "detail": "ok"}
+            backend, "check", return_value={"status": "fine", "detail": "ok"}
         ) as check:
-            self.call("category", level="deep", category="corrupted")
+            self.call("category", level="deep", category="broken")
             self.assertEqual(check.call_count, 1)
             self.assertEqual(check.call_args.args[:2], (str(self.path), "deep"))
-            self.assertEqual(self.call(status="suspicious")["rows"], original)
-            self.assertEqual(self.call()["counts"], {"healthy": 1, "suspicious": 1})
-            self.call("category", level="deep", category="corrupted")
+            self.assertEqual(self.call(status="glitchy")["rows"], original)
+            self.assertEqual(self.call()["counts"], {"fine": 1, "glitchy": 1})
+            self.call("category", level="deep", category="broken")
             self.assertEqual(self.call()["info"]["total"], 0)
             with self.assertRaises(ValueError):
                 self.call("category", level="deep", category="")
@@ -326,7 +478,7 @@ class BackendTest(unittest.TestCase):
             "check",
             side_effect=[
                 {"status": "unchecked", "detail": "failed"},
-                {"status": "healthy", "detail": "good"},
+                {"status": "fine", "detail": "good"},
             ],
         ):
             self.call("smart")
@@ -344,19 +496,19 @@ class BackendTest(unittest.TestCase):
             backend,
             "check",
             side_effect=[
-                {"status": "suspicious", "detail": "warning"},
-                {"status": "healthy", "detail": "ok"},
+                {"status": "glitchy", "detail": "warning"},
+                {"status": "fine", "detail": "ok"},
             ],
         ):
             self.call("smart")
         with patch.object(
-            backend, "check", return_value={"status": "healthy", "detail": "ok"}
+            backend, "check", return_value={"status": "fine", "detail": "ok"}
         ) as check:
             self.call("quick", flagged=True)
             self.assertFalse(check.called)
             self.call("deep", flagged=True)
             check.assert_called_once()
-            self.assertEqual(self.call()["counts"], {"healthy": 2})
+            self.assertEqual(self.call()["counts"], {"fine": 2})
 
     def test_lease_and_stop(self):
         import dispatch
@@ -397,7 +549,7 @@ class BackendTest(unittest.TestCase):
             "finish",
             root=root,
             token=job["token"],
-            result={"status": "healthy", "detail": "ok"},
+            result={"status": "fine", "detail": "ok"},
         )
         report = self.call()
         self.assertEqual(report["counts"], {"unchecked": 2})
@@ -471,7 +623,7 @@ class BackendTest(unittest.TestCase):
                 self.assertTrue(finished.wait(8))
                 slot.join(2)
                 report = self.call()
-                self.assertEqual(report["counts"], {"healthy": 1}, report)
+                self.assertEqual(report["counts"], {"fine": 1}, report)
                 self.assertFalse(report["info"]["running"])
                 self.assertEqual(report["info"]["done"], 1)
                 self.call("smart", desktop=mapping)
@@ -517,9 +669,9 @@ class BackendTest(unittest.TestCase):
         desktop.mkdir()
         (desktop / "a.mp4").hardlink_to(file)
         result = worker.run_job(job, desktop, root, 1, False, lambda: False)
-        self.assertEqual(result["status"], "corrupted")
+        self.assertEqual(result["status"], "broken")
         self.call("finish", root=root, token=job["token"], result=result)
-        self.assertEqual(self.call()["counts"], {"corrupted": 1, "unchecked": 2})
+        self.assertEqual(self.call()["counts"], {"broken": 1, "unchecked": 2})
 
     def test_worker_smb_mapping(self):
         import worker
@@ -616,9 +768,9 @@ class SMBTimeTest(unittest.TestCase):
                 )["status"]
 
             with patch.object(
-                worker, "check", return_value={"status": "healthy"}
+                worker, "check", return_value={"status": "fine"}
             ) as decode:
-                self.assertEqual(verify(sec + 999999999), "healthy")
+                self.assertEqual(verify(sec + 999999999), "fine")
                 self.assertEqual(verify(sec + 999999999, smb=False), "unchecked")
                 self.assertEqual(verify(sec - 1), "unchecked")
                 self.assertEqual(verify(sec + 1000000000), "unchecked")

@@ -15,7 +15,6 @@
   flex: 1;
   background: #162431;
   color: #eee;
-  text-transform: capitalize;
   border: 1px solid #546773;
   border-radius: 8px;
   text-align: left;
@@ -32,13 +31,13 @@
 .sh-cards strong {
   font-size: 1.6rem;
 }
-.sh-main .sh-corrupted {
+.sh-main .sh-broken {
   color: #ff929b !important;
 }
-.sh-main .sh-healthy {
+.sh-main .sh-fine {
   color: #78ddb3 !important;
 }
-.sh-main .sh-suspicious {
+.sh-main .sh-glitchy {
   color: #ffd17d !important;
 }
 .sh-main small {
@@ -59,14 +58,21 @@
 }
 .sh-row {
   display: grid;
-  grid-template-columns: 1fr 3.5fr 1.6fr;
+  grid-template-columns: auto 1fr 3.5fr 1.6fr;
   gap: 1.25rem;
   padding: 1rem 0;
   border-bottom: 1px solid #51616c;
   overflow-wrap: anywhere;
 }
-.sh-row b {
-  text-transform: capitalize;
+.sh-row input[type="checkbox"] {
+  align-self: start;
+  width: 1.1rem;
+  height: 1.1rem;
+  margin-top: 0.2rem;
+}
+.sh-row .sh-summary {
+  margin: 0.35rem 0;
+  font-size: 1.05rem;
 }
 .sh-row .sh-actions {
   margin: 0;
@@ -79,8 +85,11 @@
 }
 @media (max-width: 760px) {
   .sh-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: auto 1fr;
     gap: 0.5rem;
+  }
+  .sh-row > :nth-child(n + 3) {
+    grid-column: 2;
   }
 }
 .sh-main .sh-target {
@@ -91,45 +100,10 @@
   padding: 0.4rem;
   max-width: 100%;
 }
-.sh-main .sh-scope {
-  padding: 0.65rem 0.9rem;
-  border-left: 3px solid #70d2ee;
-  background: #162431;
-  color: #ebf6ff;
+.sh-advanced {
+  margin: 0.5rem 0 1rem;
 }
-.sh-main .sh-impact-options {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.6rem;
-  margin-bottom: 1rem;
-}
-.sh-impact-options button {
-  background: #162431;
-  border: 1px solid #546773;
-  border-radius: 6px;
-  text-transform: capitalize;
-  padding: 0.4rem 0.75rem;
-}
-.sh-impact-options button[aria-pressed="true"] {
-  border-color: currentColor;
-  box-shadow: inset 0 -2px currentColor;
-}
-.sh-main .sh-minor {
-  color: #8dd5ff;
-}
-.sh-main .sh-degraded {
-  color: #ffc077;
-}
-.sh-main .sh-severe {
-  color: #ff8996;
-}
-.sh-recovery {
-  margin: 0.5rem 0;
-}
-.sh-recovery strong {
-  text-transform: capitalize;
-}
+.sh-advanced summary,
 .sh-row summary {
   cursor: pointer;
 }
