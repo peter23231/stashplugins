@@ -1,0 +1,42 @@
+name: Scene Converter
+description: Make a browser-playable MP4 next to videos such as WMV or AVI, add it to the same scene and make it the primary file. Originals are never deleted.
+version: 0.1.0
+interface: raw
+exec:
+  - python3
+  - "{pluginDir}/backend.py"
+ui:
+  javascript:
+    - sceneConverter.js
+  css:
+    - sceneConverter.css
+settings:
+  hevc:
+    displayName: Treat HEVC as unplayable
+    description: Also offer HEVC (H.265) videos for conversion to H.264. Turn on if your browser cannot play them.
+    type: BOOLEAN
+  crf:
+    displayName: Quality (CRF)
+    description: 14 to 28, defaults to 20. Lower looks better and makes larger files.
+    type: NUMBER
+  preset:
+    displayName: Encoder preset
+    description: x264 preset such as veryfast, fast, medium or slow. Defaults to medium. Slower presets make smaller files.
+    type: STRING
+tasks:
+  - name: Find incompatible videos
+    description: List all videos that browsers cannot play in the Stash log. Changes nothing. The same list is under Settings → Tools → Scene Converter.
+    defaultArgs:
+      mode: find
+  - name: Convert all incompatible videos
+    description: Make a playable MP4 for every video on that list. Originals are kept, so this needs a lot of disk space and can run for days.
+    defaultArgs:
+      mode: all
+  - name: Convert only videos that need no re-encoding
+    description: Like the task above, but only where the picture can be copied without quality loss. Fast. Videos that turn out to need re-encoding are skipped.
+    defaultArgs:
+      mode: copy
+  - name: Resume conversions
+    description: Continue the queue after Stop or a Stash restart. Choose videos under Settings → Tools → Scene Converter.
+    defaultArgs:
+      mode: resume

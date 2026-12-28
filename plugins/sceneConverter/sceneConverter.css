@@ -1,0 +1,60 @@
+.scv-main {
+  max-width: 1100px;
+  margin: 2rem auto;
+  padding: 0 1.25rem 5rem;
+}
+.scv-main h3 {
+  margin-top: 2.5rem;
+}
+.scv-actions,
+.scv-panel,
+.scv-scene {
+  display: flex;
+  gap: 0.7rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.scv-main > .scv-actions {
+  margin: 0.85rem 0;
+}
+.scv-panel {
+  margin: 0.75rem 0;
+}
+.scv-scene {
+  margin: 0.4rem 0;
+}
+.scv-row {
+  display: flex;
+  gap: 1.25rem;
+  padding: 0.8rem 0;
+  border-bottom: 1px solid #51616c;
+  overflow-wrap: anywhere;
+}
+.scv-row > div:not(.scv-actions) {
+  flex: 1;
+}
+.scv-row > b {
+  width: 9.5rem;
+}
+.scv-row > input {
+  width: 1.1rem;
+  height: 1.1rem;
+  margin-top: 0.25rem;
+}
+.scv-row small {
+  display: block;
+  opacity: 0.75;
+}
+.scv-row summary {
+  cursor: pointer;
+}
+.scv-done {
+  color: #78ddb3;
+}
+.scv-failed {
+  color: #ff929b;
+}
+.scv-converting,
+.scv-converted {
+  color: #70d2ee;
+}
