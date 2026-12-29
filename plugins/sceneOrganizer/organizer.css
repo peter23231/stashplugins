@@ -1,0 +1,411 @@
+/* Scene Organizer — Native Stash Bootstrap & Theme Integration */
+
+.so {
+  width: 100%;
+  min-width: 0;
+  color: inherit;
+  overflow-wrap: anywhere;
+  font-size: 0.9rem;
+}
+
+.so-page {
+  padding: 0.75rem 1.25rem 2rem;
+  max-width: 1700px;
+  margin: 0 auto;
+}
+
+/* Native Stash Cards & Sections */
+.so .so-card-section {
+  background: var(--card-bg, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+  border-radius: 0.45rem;
+  padding: 0.75rem 0.9rem;
+  margin-bottom: 0.75rem;
+  min-width: 0;
+}
+
+.so .so-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.55rem;
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+}
+
+.so .so-section-title {
+  font-size: 0.85rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  opacity: 0.85;
+  margin: 0;
+}
+
+.so .so-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0.35rem 0;
+}
+
+.so .so-muted {
+  color: var(--text-muted, rgba(255, 255, 255, 0.62));
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+/* Missing-metadata summary bar */
+.so .so-missing-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 0.55rem;
+}
+
+.so .so-missing-pill {
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0.16rem 0.5rem;
+  border-radius: 999px;
+  background: rgba(255, 193, 7, 0.14);
+  border: 1px solid rgba(255, 193, 7, 0.38);
+  color: #ffd43b;
+}
+
+.so .so-done-pill {
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0.16rem 0.5rem;
+  border-radius: 999px;
+  background: rgba(40, 167, 69, 0.18);
+  border: 1px solid rgba(40, 167, 69, 0.45);
+  color: #8ce99a;
+}
+
+/* Assigned Metadata Removable Chips */
+.so .so-chip-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.32rem;
+  margin: 0.3rem 0;
+}
+
+.so .so-chip-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  opacity: 0.72;
+  min-width: 5.2rem;
+}
+
+.so .so-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.so .so-chip-x {
+  background: none;
+  border: none;
+  color: inherit;
+  opacity: 0.6;
+  cursor: pointer;
+  padding: 0 0.12rem;
+  font-size: 0.9rem;
+  line-height: 1;
+}
+
+.so .so-chip-x:hover {
+  opacity: 1;
+  color: #ff6b6b;
+}
+
+/* Performer Suggestion Cards */
+.so .so-person-card {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.45rem 0.55rem;
+  margin: 0.35rem 0;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  border-radius: 0.4rem;
+  background: rgba(0, 0, 0, 0.16);
+}
+
+.so .so-person-card img {
+  width: 2.8rem;
+  height: 3.4rem;
+  object-fit: cover;
+  border-radius: 0.3rem;
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.so .so-person-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.so .so-person-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-bottom: 0.25rem;
+}
+
+.so .so-score-pill {
+  display: inline-block;
+  padding: 0.08rem 0.4rem;
+  border-radius: 0.25rem;
+  font-size: 0.74rem;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.so .so-score-high {
+  background: rgba(40, 167, 69, 0.24);
+  color: #8ce99a;
+}
+
+.so .so-path-pill {
+  display: inline-block;
+  padding: 0.08rem 0.4rem;
+  border-radius: 0.25rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+
+/* Accept list */
+.so .so-accept {
+  border-color: rgba(40, 167, 69, 0.45);
+}
+
+.so .so-item-group {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  gap: 0.5rem;
+  padding: 0.25rem 0;
+}
+
+.so .so-item-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.1rem 0.9rem;
+}
+
+.so .so-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0.1rem 0;
+  cursor: pointer;
+}
+
+.so .so-item-off .so-item-value {
+  opacity: 0.65;
+}
+
+.so .so-item-list .so-item-value {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.so .so-item-tags .so-item > .so-muted {
+  font-size: 0.72rem;
+}
+
+.so .so-match {
+  width: auto;
+  max-width: 100%;
+}
+
+/* Tag Suggestion Chips */
+.so .so-tag-cloud {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0.35rem 0;
+}
+
+.so .so-tag-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  padding: 0.22rem 0.55rem;
+  border-radius: 999px;
+}
+
+.so .so-tag-count {
+  font-size: 0.72rem;
+  opacity: 0.72;
+}
+
+/* Suggestion Grid */
+.so .so-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 0.75rem;
+}
+
+/* Queue 2-Column Workspace */
+.so .so-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.so .so-player-col {
+  position: sticky;
+  top: 4.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.so .so-video-frame {
+  background: #000;
+  border-radius: 0.45rem;
+  overflow: hidden;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+}
+
+.so video {
+  display: block;
+  width: 100%;
+  max-height: 68vh;
+  background: #000;
+}
+
+.so .so-player-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0.5rem 0.65rem;
+  background: var(--card-bg, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+  border-radius: 0.45rem;
+}
+
+/* Queue Header & Progress */
+.so .so-queue-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-bottom: 0.65rem;
+}
+
+.so .so-progress-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+  margin-bottom: 0.75rem;
+}
+
+.so .so-progress-fill {
+  height: 100%;
+  background: var(--primary, #3b82f6);
+  transition: width 0.2s ease;
+}
+
+.so .so-kbd-hint {
+  font-size: 0.76rem;
+  opacity: 0.68;
+}
+
+.so kbd {
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 0.22rem;
+  padding: 0.05rem 0.32rem;
+  font-size: 0.72rem;
+}
+
+/* Collapsible Native Details */
+.so details.so-fold {
+  background: var(--card-bg, rgba(255, 255, 255, 0.03));
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  border-radius: 0.45rem;
+  padding: 0.55rem 0.8rem;
+  margin-bottom: 0.65rem;
+}
+
+.so details.so-fold > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.88rem;
+  user-select: none;
+}
+
+/* Floating Toast Notification with Undo */
+.so-toast-stack {
+  position: fixed;
+  bottom: 1.25rem;
+  right: 1.25rem;
+  z-index: 10005;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  max-width: 24rem;
+}
+
+.so-toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.55rem 0.85rem;
+  border-radius: 0.45rem;
+  background: #1e2430;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f1f5f9;
+  font-size: 0.84rem;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.so-toast-err {
+  background: #3b181c;
+  border-color: #c92a2a;
+}
+
+/* Inline toolbar injection on /scenes */
+.so-scenes-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-left: 0.5rem;
+}
+
+@media (max-width: 960px) {
+  .so .so-layout {
+    grid-template-columns: 1fr;
+  }
+  .so .so-player-col {
+    position: static;
+  }
+  .so video {
+    max-height: 40vh;
+  }
+}

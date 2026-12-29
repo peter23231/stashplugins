@@ -1,0 +1,9 @@
+name: Scene Organizer
+description: Fill in scene details from your stash-box databases and StashNet, one scene at a time or through a queue.
+version: 0.2.1
+ui:
+  javascript:
+    - organizer.js
+    - review.js
+  css:
+    - organizer.css
