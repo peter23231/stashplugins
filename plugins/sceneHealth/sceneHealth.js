@@ -235,7 +235,26 @@
     );
   }
 
+  // Stash resets the title shortly after a page change, so it is kept while the page is open.
+  function useTabTitle() {
+    api.React.useLayoutEffect(() => {
+      const site = () => document.title.split(" | ").pop() || "Stash";
+      const apply = () => {
+        const title = "Scene Health | " + site();
+        if (document.title !== title) document.title = title;
+      };
+      apply();
+      const observer = new MutationObserver(apply);
+      observer.observe(document.head, { childList: true, subtree: true, characterData: true });
+      return () => {
+        observer.disconnect();
+        document.title = site();
+      };
+    }, []);
+  }
+
   function Dashboard() {
+    useTabTitle();
     const [status, setStatus] = useState("");
     const [search, setSearch] = useState("");
     const [offset, setOffset] = useState(0);

@@ -171,7 +171,26 @@
     );
   }
 
+  // Stash resets the title shortly after a page change, so it is kept while the page is open.
+  function useTabTitle() {
+    React.useLayoutEffect(() => {
+      const site = () => document.title.split(" | ").pop() || "Stash";
+      const apply = () => {
+        const title = "Scene Converter | " + site();
+        if (document.title !== title) document.title = title;
+      };
+      apply();
+      const observer = new MutationObserver(apply);
+      observer.observe(document.head, { childList: true, subtree: true, characterData: true });
+      return () => {
+        observer.disconnect();
+        document.title = site();
+      };
+    }, []);
+  }
+
   function Page() {
+    useTabTitle();
     const [report, error, refresh] = usePolling({ mode: "report" }, true);
     const [groups, setGroups] = useState(null);
     const [picked, setPicked] = useState(new Set());

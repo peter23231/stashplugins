@@ -678,7 +678,26 @@
     ignored: ["Ignored", "Hidden from the other lists."],
   };
 
+  // Stash resets the title shortly after a page change, so it is kept while the page is open.
+  function useTabTitle() {
+    React.useLayoutEffect(() => {
+      const site = () => document.title.split(" | ").pop() || "Stash";
+      const apply = () => {
+        const title = "Scene Parts | " + site();
+        if (document.title !== title) document.title = title;
+      };
+      apply();
+      const observer = new MutationObserver(apply);
+      observer.observe(document.head, { childList: true, subtree: true, characterData: true });
+      return () => {
+        observer.disconnect();
+        document.title = site();
+      };
+    }, []);
+  }
+
   function Page() {
+    useTabTitle();
     const edits = useRef(new Map()).current;
     const bulk = useBulk(edits);
     const [busy, failure, run] = useAction();

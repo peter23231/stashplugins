@@ -2476,7 +2476,26 @@
   // ---------------------------------------------------------------------------
   // 1. Native Stash Route: /plugins/scene-compare
   // ---------------------------------------------------------------------------
+  // Stash resets the title shortly after a page change, so it is kept while the page is open.
+  function useTabTitle() {
+    React.useLayoutEffect(() => {
+      const site = () => document.title.split(" | ").pop() || "Stash";
+      const apply = () => {
+        const title = "Scene Compare | " + site();
+        if (document.title !== title) document.title = title;
+      };
+      apply();
+      const observer = new MutationObserver(apply);
+      observer.observe(document.head, { childList: true, subtree: true, characterData: true });
+      return () => {
+        observer.disconnect();
+        document.title = site();
+      };
+    }, []);
+  }
+
   function SceneComparePage() {
+    useTabTitle();
     const containerRef = React.useRef(null);
 
     React.useEffect(() => {

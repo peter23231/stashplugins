@@ -1,6 +1,6 @@
 name: Scene Parts
 description: Link the parts of multi-part scenes, jump to the next or previous part on the scene page, and get suggestions from numbered names.
-version: 0.1.1
+version: 0.1.2
 ui:
   javascript:
     - parts.js

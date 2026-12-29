@@ -1,6 +1,6 @@
 name: Scene Converter
 description: Make a browser-playable MP4 next to videos such as WMV or AVI, add it to the same scene and make it the primary file. Originals are never deleted.
-version: 0.1.0
+version: 0.1.1
 interface: raw
 exec:
   - python3

@@ -75,7 +75,7 @@ async function graphql({ query, variables: v = {} }) {
 }
 
 const page = `<!doctype html><meta charset=utf-8><style>body{margin:0}</style><link rel=stylesheet href=/sc.css><div style="height:56px;background:#222"></div><div id=root class=sc-page></div>
-<script>window.PluginApi={React:{useRef:()=>({current:document.getElementById("root")}),useEffect:f=>f(),createElement(){}},
+<script>window.PluginApi={React:{useRef:()=>({current:document.getElementById("root")}),useEffect:f=>f(),useLayoutEffect:f=>f(),createElement(){}},
 register:{route:(_,C)=>C()},patch:{before(){}}};</script><script src=/sc.js></script>`;
 
 const server = http.createServer((req, res) => {
