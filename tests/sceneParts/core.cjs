@@ -1,6 +1,7 @@
 const test = require("node:test"),
   assert = require("node:assert/strict");
 const {
+  detailChanges,
   suggest,
   ordered,
   numberNew,
@@ -256,6 +257,54 @@ test("order and numbers", () => {
     { id: "8", index: 1 },
     { id: "9", index: 2 },
   ]);
+});
+test("group details", () => {
+  const part = (tags, more = {}) => ({
+    scene: {
+      studio: { id: "1" },
+      date: "2020-01-02",
+      files: [{ duration: 60.4 }],
+      tags: tags.map((id) => ({ id })),
+      ...more,
+    },
+  });
+  const empty = { studio: null, date: null, duration: null, tags: [] };
+  const two = [part(["1", "2"]), part(["2", "1", "3"], { date: "2021-01-01" })];
+  const all = {
+    studio_id: "1",
+    date: "2020-01-02",
+    duration: 121,
+    tag_ids: ["1", "2"],
+  };
+  assert.deepEqual(detailChanges(empty, [], two), all);
+  const filled = {
+    studio: { id: "1" },
+    date: "2020-01-02",
+    duration: 121,
+    tags: [{ id: "2" }, { id: "1" }],
+  };
+  assert.deepEqual(detailChanges(filled, two, two), {});
+  // A new part changes what came from the parts, not what was typed in.
+  const three = [...two, part(["2"], { studio: { id: "9" } })];
+  assert.deepEqual(detailChanges(filled, two, three), {
+    studio_id: null,
+    duration: 181,
+    tag_ids: ["2"],
+  });
+  const typed = {
+    studio: { id: "5" },
+    date: "1999-01-01",
+    duration: 7,
+    tags: [{ id: "8" }],
+  };
+  assert.deepEqual(detailChanges(typed, two, three), {});
+  assert.deepEqual(detailChanges(typed, three, three), {});
+  assert.deepEqual(
+    detailChanges(empty, two, [
+      part([], { studio: null, date: null, files: [] }),
+    ]),
+    {},
+  );
 });
 test("large library", () => {
   const list = [];

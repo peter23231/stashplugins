@@ -288,6 +288,143 @@ async function main(section, index) {
         assert.equal((await groups()).length, 3);
         assert.equal((await order("Lake House")).length, 2);
       },
+      async details() {
+        const make = async (kind, name) =>
+          (await gql(`mutation{${kind}Create(input:{name:"${name}"}){id}}`))[
+            kind + "Create"
+          ].id;
+        const [shared, single, own] = [
+          await make("tag", "Shared"),
+          await make("tag", "Single"),
+          await make("tag", "Own"),
+        ];
+        const studio = await make("studio", "Lake Studio");
+        for (const n of [1, 2, 3])
+          await gql(
+            "mutation($i:SceneUpdateInput!){sceneUpdate(input:$i){id}}",
+            {
+              i: {
+                id: id("Lake House Part " + n),
+                studio_id: studio,
+                date: "2020-01-0" + n,
+                tag_ids: n === 1 ? [shared, single] : [shared],
+              },
+            },
+          );
+        const look = async (name) => {
+          const { groups } = (
+            await gql(
+              "{findGroups(filter:{per_page:-1}){groups{name date duration front_image_path studio{name} tags{name}}}}",
+            )
+          ).findGroups;
+          const g = groups.find((x) => x.name === name);
+          const bytes = async (u) =>
+            Buffer.from(await (await fetch(u)).arrayBuffer()).toString(
+              "base64",
+            );
+          let cover = g.front_image_path.includes("default=true")
+            ? "none"
+            : "other";
+          if (cover === "other")
+            for (const s of scenes)
+              if (
+                (await bytes(g.front_image_path)) ===
+                (await bytes(`${url}/scene/${s.id}/screenshot`))
+              )
+                cover = names.find((n) => id(n) === s.id);
+          return [
+            cover,
+            g.date,
+            g.duration,
+            g.studio?.name ?? null,
+            g.tags.map((t) => t.name),
+          ];
+        };
+        // Groups from before: one made here, one by hand, one with its own details.
+        await linkLake();
+        await gql(
+          "mutation($s:ID!,$g:ID!){sceneUpdate(input:{id:$s,groups:[{group_id:$g,scene_index:1}]}){id}}",
+          { s: id("Lonely"), g: other },
+        );
+        p.on("dialog", (d) => d.accept());
+        await p.goto(url + "/plugins/scene-parts");
+        await p.getByRole("button", { name: "Fill in group details" }).click();
+        await p.getByText("Filled in 1 group.").waitFor();
+        assert.deepEqual(await look("Lake House"), [
+          "Lake House Part 1",
+          "2020-01-01",
+          6,
+          "Lake Studio",
+          ["Shared"],
+        ]);
+        assert.deepEqual(await look("Favorites"), [
+          "none",
+          null,
+          null,
+          null,
+          [],
+        ]);
+        await p.getByRole("button", { name: "Fill in group details" }).click();
+        await p.getByText("Filled in 0 groups.").waitFor();
+
+        // New groups get it at once.
+        await p.getByRole("button", { name: "Link 2 scenes" }).click();
+        await p.getByText("Nothing to show here.").waitFor();
+        assert.deepEqual(await look("Red Barn"), [
+          "Red Barn",
+          null,
+          4,
+          null,
+          [],
+        ]);
+        await p.goto(url + "/groups");
+        await p.getByText("Red Barn").first().waitFor();
+        await p.waitForLoadState("networkidle");
+        await shot("groups");
+
+        // Another first part brings its cover and date. Own changes stay.
+        const g = (await groups()).find((x) => x.name === "Lake House").id;
+        await gql("mutation($i:GroupUpdateInput!){groupUpdate(input:$i){id}}", {
+          i: { id: g, tag_ids: [own] },
+        });
+        await p.goto(url + "/scenes/" + id("Lake House Part 2"));
+        await openParts();
+        await p
+          .getByRole("button", { name: "Move Lake House Part 2 up" })
+          .click();
+        const bar = p.getByRole("navigation", { name: "Parts of Lake House" });
+        await bar.getByText("Part 1 of 3").waitFor();
+        await until(
+          async () => (await look("Lake House"))[1] === "2020-01-02",
+          "new date",
+        );
+        assert.deepEqual(await look("Lake House"), [
+          "Lake House Part 2",
+          "2020-01-02",
+          6,
+          "Lake Studio",
+          ["Own"],
+        ]);
+        const pixel =
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        await gql("mutation($i:GroupUpdateInput!){groupUpdate(input:$i){id}}", {
+          i: { id: g, front_image: pixel },
+        });
+        await p
+          .getByRole("button", { name: "Unlink Lake House Part 2" })
+          .click();
+        await until(
+          async () => (await look("Lake House"))[2] === 4,
+          "new duration",
+        );
+        assert.deepEqual(await look("Lake House"), [
+          "other",
+          "2020-01-01",
+          4,
+          "Lake Studio",
+          ["Own"],
+        ]);
+      },
       async navigation() {
         await linkLake();
         await p.goto(url + "/scenes/" + id("Lake House Part 1"));
@@ -375,7 +512,7 @@ async function main(section, index) {
 }
 
 Promise.allSettled(
-  ["suggestions", "linkAll", "navigation", "byHand"].map(main),
+  ["suggestions", "linkAll", "details", "navigation", "byHand"].map(main),
 ).then((results) => {
   for (const r of results) if (r.reason) console.error(r.reason);
   if (results.some((r) => r.reason)) process.exitCode = 1;

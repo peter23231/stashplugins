@@ -1,4 +1,4 @@
-# Scene Parts 0.1.0
+# Scene Parts 0.1.1
 
 Links the parts of multi-part scenes and takes you from one part to the next on the scene page.
 
@@ -12,6 +12,8 @@ Links the parts of multi-part scenes and takes you from one part to the next on 
 ## How links are stored
 
 Linked scenes are an ordinary Stash group, and the order is the scene number in that group. Links therefore stay when you remove the plugin. Groups you already have get the buttons too, in the order of their scene numbers.
+
+Groups made by this plugin get their look from the parts: the cover and date of the first part, the tags and studio that all parts share, and the total duration. This follows when you add, remove or reorder parts, except for fields you changed yourself. For groups from before version 0.1.1, press **Fill in group details** on the suggestions page. It fills empty fields only. Groups you made yourself are never changed.
 
 **Unlink all** deletes the group, and only appears for groups made by this plugin. Unlinking one of the last two parts does the same after asking. Scenes and files are never deleted.
 

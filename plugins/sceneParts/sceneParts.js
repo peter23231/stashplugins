@@ -2,7 +2,8 @@
   "use strict";
   const api = window.PluginApi;
   if (!api) return;
-  const { suggest, ordered, numberNew, move, nameOf } = window.ScenePartsCore;
+  const { suggest, ordered, numberNew, move, nameOf, detailChanges } =
+    window.ScenePartsCore;
   const {
     React,
     GQL,
@@ -24,7 +25,19 @@
   const fields = `id title files{basename duration} paths{screenshot} studio{id name}
     performers{id name} groups{scene_index group{id name}}`;
   const queries = {
-    group: gql`query ScenePartsGroup($id:ID!){findGroup(id:$id){id name custom_fields scenes{${fields}}}}`,
+    group: gql`query ScenePartsGroup($id:ID!){findGroup(id:$id){id name custom_fields date duration
+      front_image_path studio{id} tags{id} scenes{date tags{id} ${fields}}}}`,
+    groups: gql`
+      query ScenePartsGroups {
+        findGroups(filter: { per_page: -1 }) {
+          groups {
+            id
+            name
+            custom_fields
+          }
+        }
+      }
+    `,
     all: gql`query ScenePartsAll{findScenes(filter:{per_page:-1}){scenes{${fields}}}}`,
     search: gql`query ScenePartsSearch($q:String!){findScenes(filter:{q:$q,per_page:12}){scenes{${fields}}}}`,
     links: gql`
@@ -52,6 +65,24 @@
         groupCreate(input: $input) {
           id
           name
+        }
+      }
+    `,
+    update: gql`
+      mutation ScenePartsUpdate($input: GroupUpdateInput!) {
+        groupUpdate(input: $input) {
+          id
+          date
+          duration
+          front_image_path
+          studio {
+            id
+            name
+          }
+          tags {
+            id
+            name
+          }
         }
       }
     `,
@@ -121,6 +152,64 @@
       variables: { input: { id, groups } },
     });
   }
+  /** A picture as a data URL, or null if Stash only has its placeholder. */
+  async function picture(url) {
+    // Same host as this page, also when Stash reports another address.
+    const { pathname, search } = new URL(url, location.href);
+    const response = await fetch(pathname + search);
+    if (!response.ok) throw Error("Could not load a cover: " + response.status);
+    const blob = await response.blob();
+    if (!/^image\/(?!svg)/.test(blob.type)) return null;
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  }
+  async function coverChange(group, before) {
+    const first = group.parts[0]?.scene,
+      old = before[0]?.scene;
+    if (!first) return {};
+    if (!/[?&]default=true/.test(group.front_image_path || "?default=true")) {
+      // Replace it only if it is the cover of the scene that was first before.
+      if (!old || old.id === first.id) return {};
+      const [now, was] = await Promise.all(
+        [group.front_image_path, old.paths.screenshot].map(picture),
+      );
+      if (now !== was) return {};
+    }
+    const front_image = await picture(first.paths.screenshot);
+    return front_image ? { front_image } : {};
+  }
+  /** Cover, tags, studio, date and duration, only for groups made here. */
+  async function fillDetails(groupId, before) {
+    const group = await getGroup(groupId);
+    if (!group?.own || !group.parts.length) return false;
+    const input = {
+      ...detailChanges(group, before || group.parts, group.parts),
+      ...(await coverChange(group, before || group.parts)),
+    };
+    if (!Object.keys(input).length) return false;
+    // Updates the group in Stash's cache too.
+    await client().mutate({
+      mutation: queries.update,
+      variables: { input: { id: groupId, ...input } },
+    });
+    return true;
+  }
+  /** Runs a change to the parts of a group and brings its details along. */
+  async function withDetails(groupId, change) {
+    const before = (await getGroup(groupId))?.parts || [];
+    await change();
+    await fillDetails(groupId, before).catch((e) => {
+      throw Error(
+        "The scenes are saved, but not the group's cover and details. " +
+          e.message,
+      );
+    });
+  }
+
   /** Returns what it did, for undo. */
   async function join(name, groupId, parts) {
     const added = [];
@@ -133,11 +222,13 @@
       }
       const group = await getGroup(groupId);
       if (!group) throw Error("The group no longer exists.");
-      for (const { id, index } of numberNew(group.parts, parts)) {
-        await place(groupId, id, index);
-        created = null;
-        added.push(id);
-      }
+      await withDetails(groupId, async () => {
+        for (const { id, index } of numberNew(group.parts, parts)) {
+          await place(groupId, id, index);
+          created = null;
+          added.push(id);
+        }
+      });
       return { groupId, isNew, added };
     } catch (e) {
       // Nothing was added yet, so don't leave an empty group behind.
@@ -156,7 +247,9 @@
   }
   async function undoJoin({ groupId, isNew, added }) {
     if (isNew) return write("destroy", { id: groupId });
-    for (const id of added) await place(groupId, id, null);
+    await withDetails(groupId, async () => {
+      for (const id of added) await place(groupId, id, null);
+    });
   }
   async function unlinkAll(group) {
     // Stash unlinks the scenes itself. The open scene page has to load again.
@@ -543,7 +636,32 @@
         notice: "Undid " + done.length + " of " + state.done.length + ".",
       });
     }
-    return { ...state, linkAll, undo, stop: () => (stop.current = true) };
+    async function fillAll(groups) {
+      const { done, failed } = await each(
+        "Filling in",
+        groups,
+        async (g, out) => {
+          try {
+            if (await fillDetails(g.id)) out.push(g);
+          } catch (e) {
+            throw Error(g.name + ": " + e.message);
+          }
+        },
+      );
+      // An earlier Link all can still be undone.
+      setState({
+        done: state.done,
+        failed,
+        notice: "Filled in " + plural(done.length, "group") + ".",
+      });
+    }
+    return {
+      ...state,
+      linkAll,
+      undo,
+      fillAll,
+      stop: () => (stop.current = true),
+    };
   }
 
   const tabs = {
@@ -563,6 +681,21 @@
   function Page() {
     const edits = useRef(new Map()).current;
     const bulk = useBulk(edits);
+    const [busy, failure, run] = useAction();
+    async function fillAll() {
+      const { groups } = (await read("groups")).findGroups;
+      const own = groups.filter((g) => g.custom_fields?.scene_parts);
+      if (!own.length)
+        return alert("There are no groups made by Scene Parts yet.");
+      if (
+        confirm(
+          "Fill in cover, tags, studio, date and duration for " +
+            plural(own.length, "group") +
+            " made by Scene Parts? Only empty fields are filled, and this has no Undo.",
+        )
+      )
+        bulk.fillAll(own);
+    }
     const count = useChanges();
     const { data, error } = useLoad(getSuggestions, [count]);
     const [shown, setShown] = useState(25);
@@ -634,8 +767,11 @@
           onChange: (e) => setFilter(e.target.value),
         }),
         button("Refresh", changed, { disabled: !!bulk.running }),
+        button("Fill in group details", () => run(fillAll), {
+          disabled: busy || !!bulk.running,
+        }),
       ),
-      problem(error),
+      problem(error || failure),
       (bulk.running || bulk.notice) &&
         h(
           "div",
@@ -782,8 +918,10 @@
     const reorder = (from, to) =>
       run(async () => {
         try {
-          for (const { id, index } of move(group.parts, from, to))
-            await place(groupId, id, index);
+          await withDetails(groupId, async () => {
+            for (const { id, index } of move(group.parts, from, to))
+              await place(groupId, id, index);
+          });
         } finally {
           changed();
         }
@@ -802,8 +940,11 @@
       group.own && group.parts.length <= 2
         ? dissolve()
         : run(async () => {
-            await place(groupId, id, null);
-            changed();
+            try {
+              await withDetails(groupId, () => place(groupId, id, null));
+            } finally {
+              changed();
+            }
           });
     return h(
       "section",

@@ -275,7 +275,55 @@
       .map(({ id, index }) => ({ id, index }));
   }
 
-  const core = { suggest, readings, ordered, numberNew, move, nameOf };
+  /** What a group can take over from its parts. */
+  function detailsOf(parts) {
+    const scenes = parts.map((p) => p.scene);
+    if (!scenes.length)
+      return { studio_id: null, date: null, duration: null, tag_ids: [] };
+    const [first] = scenes;
+    const studio = first.studio?.id;
+    const lengths = scenes.map((s) => s.files[0]?.duration);
+    return {
+      studio_id:
+        studio && scenes.every((s) => s.studio?.id === studio) ? studio : null,
+      date: first.date || null,
+      duration: lengths.every(Boolean)
+        ? Math.round(lengths.reduce((a, b) => a + b))
+        : null,
+      tag_ids: first.tags
+        .map((t) => t.id)
+        .filter((id) => scenes.every((s) => s.tags.some((t) => t.id === id))),
+    };
+  }
+  /** Changes empty fields, and fields that still hold what the old parts gave. */
+  function detailChanges(group, before, after) {
+    const now = {
+      studio_id: group.studio?.id || null,
+      date: group.date || null,
+      duration: group.duration || null,
+      tag_ids: group.tags.map((t) => t.id),
+    };
+    const text = (x) =>
+      Array.isArray(x) ? [...x].sort().join() : String(x ?? "");
+    const old = detailsOf(before),
+      next = detailsOf(after);
+    return Object.fromEntries(
+      Object.keys(now)
+        .filter((k) => !text(now[k]) || text(now[k]) === text(old[k]))
+        .filter((k) => text(now[k]) !== text(next[k]))
+        .map((k) => [k, next[k]]),
+    );
+  }
+
+  const core = {
+    detailChanges,
+    suggest,
+    readings,
+    ordered,
+    numberNew,
+    move,
+    nameOf,
+  };
   if (typeof module !== "undefined" && module.exports) module.exports = core;
   else window.ScenePartsCore = core;
 })();
